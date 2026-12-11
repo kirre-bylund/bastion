@@ -139,10 +139,17 @@ type nodeState struct {
 	// never reused and a late pong can never be mistaken for the answer to a
 	// later ping.
 	pingID uint64
-	// outstanding holds the nonces of pings that have not been answered yet.
-	// Only a pong matching one of them proves the connector is alive; any other
-	// pong is stale or unrelated and must not clear the miss counter.
-	outstanding map[string]struct{}
+	// outstanding holds the nonces of pings that have not been answered yet,
+	// keyed by the nonce's sequence number. Only a pong matching one of them
+	// proves the connector is alive; any other pong is stale or unrelated and
+	// must not clear the miss counter.
+	//
+	// The set is bounded. A connector that reads pings but never answers them
+	// would otherwise grow this map by one entry per heartbeat forever, and a
+	// very late pong could still clear stale. Entries are dropped once they are
+	// older than outstandingPings, which is comfortably longer than the two
+	// intervals it takes to mark a node stale.
+	outstanding map[uint64]struct{}
 
 	// replayed is the seqs bastion replayed on the last resume, for tests and
 	// for the view.
@@ -150,6 +157,13 @@ type nodeState struct {
 
 	pending map[string]chan acp.Frame
 }
+
+// outstandingPings bounds nodeState.outstanding. A connector that reads pings
+// but never answers them would otherwise grow the set by one entry per
+// heartbeat forever, and a very late pong could still clear stale. Keeping the
+// newest few is enough: anything older than two intervals has already been
+// accounted for by the miss counter.
+const outstandingPings = 4
 
 func (h *Hub) node(id string) *nodeState {
 	h.mu.Lock()
@@ -160,7 +174,7 @@ func (h *Hub) node(id string) *nodeState {
 			units:       map[string]acp.Unit{},
 			asks:        map[string]acp.Ask{},
 			pending:     map[string]chan acp.Frame{},
-			outstanding: map[string]struct{}{},
+			outstanding: map[uint64]struct{}{},
 		}
 		h.nodes[id] = n
 	}
