@@ -308,8 +308,13 @@ func (f Frame) Validate() error {
 			return fmt.Errorf("acp: snapshot without seq")
 		}
 		for _, u := range f.Units {
-			if err := validateUnitStatus(u); err != nil {
+			if err := validateUnit(u); err != nil {
 				return err
+			}
+		}
+		for _, a := range f.Asks {
+			if a.ID == "" {
+				return fmt.Errorf("acp: snapshot ask without id")
 			}
 		}
 	case FrameEvent:
@@ -320,9 +325,18 @@ func (f Frame) Validate() error {
 		if err != nil {
 			return err
 		}
-		if u, ok := obj.(Unit); ok {
-			if err := validateUnitStatus(u); err != nil {
+		switch v := obj.(type) {
+		case Unit:
+			if err := validateUnit(v); err != nil {
 				return err
+			}
+		case Ask:
+			if v.ID == "" {
+				return fmt.Errorf("acp: ask event without id")
+			}
+		case Gone:
+			if v.ID == "" {
+				return fmt.Errorf("acp: gone event without id")
 			}
 		}
 	case FrameResult:
@@ -366,10 +380,15 @@ func (f Frame) Validate() error {
 	return nil
 }
 
-// validateUnitStatus reports whether u carries one of the five statuses. A
+// validateUnit reports whether u is publishable. An id is the key bastion
+// stores the unit under, so a missing one would overwrite the empty-string
+// entry and make a corrected retry at the same seq look already applied. A
 // unit's status is protocol data, so an unknown or missing one is malformed
 // rather than something bastion renders as known.
-func validateUnitStatus(u Unit) error {
+func validateUnit(u Unit) error {
+	if u.ID == "" {
+		return fmt.Errorf("acp: unit without id")
+	}
 	if !u.Status.Valid() {
 		return fmt.Errorf("acp: unit %q has status %q, want one of the five", u.ID, u.Status)
 	}

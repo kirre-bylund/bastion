@@ -245,6 +245,47 @@ func TestValidateUnitStatuses(t *testing.T) {
 	}
 }
 
+// TestValidateRejectsMissingIDs proves an object without an id is refused on
+// both ingestion paths. An id is the key the object is stored under, so a
+// missing one would overwrite the empty-string entry and advance the cursor,
+// after which a corrected retry at the same seq would look already applied.
+func TestValidateRejectsMissingIDs(t *testing.T) {
+	seq := uint64(1)
+
+	snapshotUnit := Frame{Type: FrameSnapshot, Units: []Unit{{ID: "", Status: StatusWorking}}, Seq: &seq}
+	if err := snapshotUnit.Validate(); err == nil {
+		t.Fatal("a snapshot unit without an id was accepted")
+	}
+	snapshotAsk := Frame{Type: FrameSnapshot, Asks: []Ask{{ID: "", Title: "which base?"}}, Seq: &seq}
+	if err := snapshotAsk.Validate(); err == nil {
+		t.Fatal("a snapshot ask without an id was accepted")
+	}
+
+	for name, obj := range map[string]any{
+		"unit":    Unit{ID: "", Status: StatusWorking},
+		"ask":     Ask{ID: "", Title: "which base?"},
+		"gone":    Gone{ID: ""},
+	} {
+		kind := map[string]EventKind{"unit": EventUnit, "ask": EventAsk, "gone": EventGone}[name]
+		f, err := NewEventFrame(seq, kind, obj)
+		if err != nil {
+			t.Fatalf("%s: build event: %v", name, err)
+		}
+		if err := f.Validate(); err == nil {
+			t.Fatalf("a %s event without an id was accepted", name)
+		}
+	}
+
+	// A message carries its seq, not an id, and is unaffected.
+	msg, err := NewEventFrame(seq, EventMessage, Message{Seq: seq, Key: "k", Body: "b"})
+	if err != nil {
+		t.Fatalf("build message event: %v", err)
+	}
+	if err := msg.Validate(); err != nil {
+		t.Fatalf("a message event was rejected: %v", err)
+	}
+}
+
 // TestValidateResultCorrelation proves the two legitimate id-less cases and the
 // one that is not. A handshake refusal happens before a command exists, so it
 // has no id; a successful result without one cannot be correlated and is
