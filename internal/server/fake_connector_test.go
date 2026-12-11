@@ -106,6 +106,14 @@ func (f *fakeConnector) send(frame acp.Frame) error {
 	return f.ws.Write(ctx, websocket.MessageText, raw)
 }
 
+// sendRaw sends an already-encoded frame, for the malformed frames a typed
+// builder cannot express.
+func (f *fakeConnector) sendRaw(raw []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return f.ws.Write(ctx, websocket.MessageText, raw)
+}
+
 // hello sends hello and returns the welcome frame.
 func (f *fakeConnector) hello(node acp.Node, since *uint64) acp.Frame {
 	f.t.Helper()
@@ -188,18 +196,34 @@ func (f *fakeConnector) snapshot(units []acp.Unit, asks []acp.Ask, messages []ac
 }
 
 // event sends an event and waits for the ack for that seq.
+//
+// Only acks received after the send count. An ack for the same seq from an
+// earlier send would otherwise satisfy the wait immediately, so a retry would
+// return before the server had processed it and the test would assert on state
+// the retry had not yet touched.
 func (f *fakeConnector) event(seq uint64, kind acp.EventKind, obj any) {
 	f.t.Helper()
 	frame, err := acp.NewEventFrame(seq, kind, obj)
 	if err != nil {
 		f.t.Fatalf("build event: %v", err)
 	}
+	f.mu.Lock()
+	before := len(f.frames)
+	f.mu.Unlock()
 	if err := f.send(frame); err != nil {
 		f.t.Fatalf("send event: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, ack := range f.framesOf(acp.FrameAck) {
+		f.mu.Lock()
+		var acks []acp.Frame
+		for _, got := range f.frames[before:] {
+			if got.Type == acp.FrameAck {
+				acks = append(acks, got)
+			}
+		}
+		f.mu.Unlock()
+		for _, ack := range acks {
 			if ack.SeqValue() == seq {
 				return
 			}

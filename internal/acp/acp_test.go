@@ -286,6 +286,49 @@ func TestValidateRejectsMissingIDs(t *testing.T) {
 	}
 }
 
+// TestMessageSeqRequired proves a message's seq is protocol data on both
+// decoding paths. A message without one, or with a null one, would decode as
+// Seq 0: two such events at different envelope sequences would both advance the
+// cursor while the second replaced the first, and a corrected retry would then
+// look already applied. An explicit zero is still a valid seq.
+func TestMessageSeqRequired(t *testing.T) {
+	for name, raw := range map[string]string{
+		"missing": `{"key":"k","body":"b"}`,
+		"null":    `{"seq":null,"key":"k","body":"b"}`,
+	} {
+		var m Message
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			t.Fatalf("%s seq: decoded %+v, want an error", name, m)
+		}
+
+		// The event path.
+		event := Frame{Type: FrameEvent, Kind: EventMessage, Object: json.RawMessage(raw)}
+		if _, err := event.DecodeObject(); err == nil {
+			t.Fatalf("%s seq: a message event decoded", name)
+		}
+
+		// The snapshot path.
+		snapshot := Frame{
+			Type:     FrameSnapshot,
+			Seq:      new(uint64),
+			Messages: []Message{{}},
+		}
+		rawSnapshot := `{"type":"snapshot","seq":9,"messages":[` + raw + `]}`
+		if err := json.Unmarshal([]byte(rawSnapshot), &snapshot); err == nil {
+			t.Fatalf("%s seq: a snapshot carrying the message decoded", name)
+		}
+	}
+
+	// An explicit zero is present, so it is accepted.
+	var zero Message
+	if err := json.Unmarshal([]byte(`{"seq":0,"key":"k","body":"b"}`), &zero); err != nil {
+		t.Fatalf("an explicit seq 0 was rejected: %v", err)
+	}
+	if zero.Seq != 0 {
+		t.Fatalf("seq = %d, want 0", zero.Seq)
+	}
+}
+
 // TestValidateResultCorrelation proves the two legitimate id-less cases and the
 // one that is not. A handshake refusal happens before a command exists, so it
 // has no id; a successful result without one cannot be correlated and is
