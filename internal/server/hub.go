@@ -290,7 +290,23 @@ func (n *nodeState) resume(cursor *uint64) (replay []acp.Frame, needSnapshot boo
 // applySnapshot replaces the node's state with a full snapshot. The replay log
 // is dropped: the snapshot supersedes it, so a cursor before the snapshot's seq
 // can no longer be resumed and must ask for a snapshot again.
-func (n *nodeState) applySnapshot(f acp.Frame) {
+//
+// A snapshot older than the cursor is rejected rather than applied. Accepting
+// one would leave the state of an earlier seq while still advertising the later
+// cursor as a resumable baseline — a resume from it would then be a lie.
+//
+// The one exception is the snapshot bastion itself asked for in welcome: the
+// connector is re-establishing a baseline, so its seq may be behind and the
+// cursor moves with the state rather than advertising a seq it no longer
+// matches. The exception covers only that first snapshot.
+func (n *nodeState) applySnapshot(f acp.Frame, c *conn) error {
+	if f.Seq == nil {
+		return fmt.Errorf("server: snapshot without seq")
+	}
+	if *f.Seq < n.seq && !c.resetBaseline {
+		return fmt.Errorf("server: snapshot seq %d is behind the cursor %d", *f.Seq, n.seq)
+	}
+	c.resetBaseline = false
 	n.units = make(map[string]acp.Unit, len(f.Units))
 	for _, u := range f.Units {
 		n.units[u.ID] = u
@@ -301,16 +317,26 @@ func (n *nodeState) applySnapshot(f acp.Frame) {
 	}
 	n.messages = append([]acp.Message(nil), f.Messages...)
 	sort.Slice(n.messages, func(i, j int) bool { return n.messages[i].Seq < n.messages[j].Seq })
-	if f.Seq != nil && *f.Seq > n.seq {
-		n.seq = *f.Seq
-	}
+	n.seq = *f.Seq
 	n.log = nil
 	n.synced = true
+	return nil
 }
 
 // applyEvent folds one event into the node's state and appends it to the replay
 // log.
+//
+// Ingestion is idempotent: a seq at or below the cursor was already delivered,
+// so it changes nothing and is not logged again. Taking the max alone was not
+// enough — a retried seq 1 after seq 2 would have restored the older state while
+// the cursor stayed at 2. The caller may still acknowledge the retry.
 func (n *nodeState) applyEvent(f acp.Frame, window int) error {
+	if f.Seq == nil {
+		return fmt.Errorf("server: event without seq")
+	}
+	if *f.Seq <= n.seq {
+		return nil
+	}
 	obj, err := f.DecodeObject()
 	if err != nil {
 		return err
@@ -326,9 +352,7 @@ func (n *nodeState) applyEvent(f acp.Frame, window int) error {
 		delete(n.units, v.ID)
 		delete(n.asks, v.ID)
 	}
-	if f.Seq != nil && *f.Seq > n.seq {
-		n.seq = *f.Seq
-	}
+	n.seq = *f.Seq
 	n.log = append(n.log, f)
 	if len(n.log) > window {
 		n.log = append([]acp.Frame(nil), n.log[len(n.log)-window:]...)
@@ -350,30 +374,54 @@ func (n *nodeState) appendMessage(m acp.Message) {
 // SendCommand dispatches a command to a node.
 //
 // The capability guard is here, not in the connector: a command the connector
-// did not declare is refused before it reaches the wire, with an error naming
-// the capability. The connector refuses it too, as a second guard.
+// did not declare is refused before it reaches the wire, with a correlated
+// refusal result and an error naming the capability. The connector refuses it
+// too, as a second guard.
 func (h *Hub) SendCommand(ctx context.Context, nodeID string, cmd acp.Command) (acp.Frame, error) {
+	frame := acp.NewCommandFrame(cmd)
+	// A command ACP itself rejects would reach the wire and then have its
+	// result rejected by handleFrame, leaving this caller to wait until its
+	// context expires. Refuse it here instead.
+	if err := frame.Validate(); err != nil {
+		return acp.NewResultFrame(cmd.ID, false, err.Error()), err
+	}
+
 	capability, err := cmd.Action.Capability()
 	if err != nil {
-		return acp.Frame{}, err
+		return acp.NewResultFrame(cmd.ID, false, err.Error()), err
 	}
 
 	h.mu.Lock()
 	n, ok := h.nodes[nodeID]
 	h.mu.Unlock()
 	if !ok {
-		return acp.Frame{}, fmt.Errorf("server: unknown node %q", nodeID)
+		return acp.NewResultFrame(cmd.ID, false, fmt.Sprintf("unknown node %q", nodeID)),
+			fmt.Errorf("server: unknown node %q", nodeID)
 	}
 
 	n.mu.Lock()
 	if !n.node.HasCapability(capability) {
 		n.mu.Unlock()
-		return acp.Frame{}, fmt.Errorf("server: node %q did not declare capability %q", nodeID, capability)
+		// The command exists, so the refusal must carry its id. Returning an
+		// empty frame would leave the caller waiting for a result that never
+		// correlates to anything.
+		errText := fmt.Sprintf("node %q did not declare capability %q", nodeID, capability)
+		return acp.NewResultFrame(cmd.ID, false, errText),
+			fmt.Errorf("server: %s", errText)
 	}
 	c := n.conn
 	if c == nil {
 		n.mu.Unlock()
-		return acp.Frame{}, fmt.Errorf("server: node %q is not connected", nodeID)
+		return acp.NewResultFrame(cmd.ID, false, fmt.Sprintf("node %q is not connected", nodeID)),
+			fmt.Errorf("server: node %q is not connected", nodeID)
+	}
+	if _, busy := n.pending[cmd.ID]; busy {
+		n.mu.Unlock()
+		// Two callers with one id would share a result channel and each other's
+		// deferred delete: one reply could complete the wrong caller, and
+		// either delete could remove the other's entry.
+		errText := fmt.Sprintf("command %q is already pending on %q", cmd.ID, nodeID)
+		return acp.NewResultFrame(cmd.ID, false, errText), fmt.Errorf("server: %s", errText)
 	}
 	ch := make(chan acp.Frame, 1)
 	n.pending[cmd.ID] = ch
@@ -381,32 +429,58 @@ func (h *Hub) SendCommand(ctx context.Context, nodeID string, cmd acp.Command) (
 
 	defer func() {
 		n.mu.Lock()
-		delete(n.pending, cmd.ID)
+		// Only remove our own entry: a replacement command must never have its
+		// pending entry deleted by this one's deferred cleanup.
+		if n.pending[cmd.ID] == ch {
+			delete(n.pending, cmd.ID)
+		}
 		n.mu.Unlock()
 	}()
 
-	if err := c.write(ctx, acp.NewCommandFrame(cmd)); err != nil {
-		return acp.Frame{}, fmt.Errorf("server: send command to %q: %w", nodeID, err)
+	// Welcome must be the first server frame. The connection is installed
+	// before its startup frames are written, so wait for readiness rather than
+	// letting a command overtake the handshake.
+	if err := c.waitReady(ctx); err != nil {
+		return acp.NewResultFrame(cmd.ID, false, err.Error()),
+			fmt.Errorf("server: send command to %q: %w", nodeID, err)
+	}
+
+	if err := c.write(ctx, frame); err != nil {
+		return acp.NewResultFrame(cmd.ID, false, err.Error()),
+			fmt.Errorf("server: send command to %q: %w", nodeID, err)
 	}
 
 	select {
 	case result := <-ch:
 		return result, nil
+	case <-c.done:
+		// The connection that carries this command is gone, so its result can
+		// never arrive. Fail the waiter instead of stranding it.
+		errText := fmt.Sprintf("connection to %q closed before command %q returned", nodeID, cmd.ID)
+		return acp.NewResultFrame(cmd.ID, false, errText), fmt.Errorf("server: %s", errText)
 	case <-ctx.Done():
-		return acp.Frame{}, fmt.Errorf("server: command %q to %q: %w", cmd.ID, nodeID, ctx.Err())
+		return acp.NewResultFrame(cmd.ID, false, ctx.Err().Error()),
+			fmt.Errorf("server: command %q to %q: %w", cmd.ID, nodeID, ctx.Err())
 	}
 }
 
-// resolveResult hands a connector's result to whoever is waiting for it.
-func (n *nodeState) resolveResult(f acp.Frame) {
+// resolveResult hands a connector's result to whoever is waiting for it. A
+// result from a retired connection is dropped: it answers a command the live
+// session may have re-issued under the same id.
+func (n *nodeState) resolveResult(f acp.Frame, c *conn) error {
 	n.mu.Lock()
+	if n.conn != c {
+		n.mu.Unlock()
+		return errNotOwner
+	}
 	ch, ok := n.pending[f.ID]
 	n.mu.Unlock()
 	if !ok {
-		return
+		return nil
 	}
 	select {
 	case ch <- f:
 	default:
 	}
+	return nil
 }

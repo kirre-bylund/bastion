@@ -211,3 +211,60 @@ func TestValidateRejectsIncompleteFrames(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateUnitStatuses proves a unit's status is protocol data on both
+// ingestion paths. A missing or unknown status must not be published as a known
+// unit, and "stale" is a bastion-side liveness mark, not a status.
+func TestValidateUnitStatuses(t *testing.T) {
+	seq := uint64(1)
+	for _, status := range []Status{"", "stale", "sleeping", StatusWorking} {
+		unit := Unit{ID: "u1", Status: status}
+		wantErr := !status.Valid()
+
+		snapshot := Frame{Type: FrameSnapshot, Units: []Unit{unit}, Seq: &seq}
+		if err := snapshot.Validate(); (err != nil) != wantErr {
+			t.Fatalf("snapshot status %q: err = %v, want error = %v", status, err, wantErr)
+		}
+
+		event, err := NewEventFrame(seq, EventUnit, unit)
+		if err != nil {
+			t.Fatalf("build event: %v", err)
+		}
+		if err := event.Validate(); (err != nil) != wantErr {
+			t.Fatalf("event status %q: err = %v, want error = %v", status, err, wantErr)
+		}
+	}
+
+	// Other event kinds carry no unit and are unaffected.
+	gone, err := NewEventFrame(seq, EventGone, Gone{ID: "u1"})
+	if err != nil {
+		t.Fatalf("build gone: %v", err)
+	}
+	if err := gone.Validate(); err != nil {
+		t.Fatalf("gone event rejected: %v", err)
+	}
+}
+
+// TestValidateResultCorrelation proves the two legitimate id-less cases and the
+// one that is not. A handshake refusal happens before a command exists, so it
+// has no id; a successful result without one cannot be correlated and is
+// malformed.
+func TestValidateResultCorrelation(t *testing.T) {
+	cases := []struct {
+		name    string
+		frame   Frame
+		wantErr bool
+	}{
+		{"command outcome ok", NewResultFrame("c1", true, ""), false},
+		{"command outcome refused", NewResultFrame("c1", false, "no"), false},
+		{"handshake refusal", NewResultFrame("", false, "unsupported protocol"), false},
+		{"successful result without id", NewResultFrame("", true, ""), true},
+		{"id-less failure without an error", NewResultFrame("", false, ""), true},
+	}
+	for _, tc := range cases {
+		err := tc.frame.Validate()
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%s: err = %v, want error = %v", tc.name, err, tc.wantErr)
+		}
+	}
+}

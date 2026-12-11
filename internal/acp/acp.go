@@ -307,19 +307,35 @@ func (f Frame) Validate() error {
 		if f.Seq == nil {
 			return fmt.Errorf("acp: snapshot without seq")
 		}
+		for _, u := range f.Units {
+			if err := validateUnitStatus(u); err != nil {
+				return err
+			}
+		}
 	case FrameEvent:
 		if f.Seq == nil {
 			return fmt.Errorf("acp: event without seq")
 		}
-		if _, err := f.DecodeObject(); err != nil {
+		obj, err := f.DecodeObject()
+		if err != nil {
 			return err
 		}
-	case FrameResult:
-		if f.ID == "" {
-			return fmt.Errorf("acp: result without id")
+		if u, ok := obj.(Unit); ok {
+			if err := validateUnitStatus(u); err != nil {
+				return err
+			}
 		}
+	case FrameResult:
 		if f.OK == nil {
 			return fmt.Errorf("acp: result without ok")
+		}
+		if f.ID == "" {
+			// A handshake refusal happens before any command exists, so it has
+			// no id to correlate. Only a failure may omit it; a successful
+			// result without an id cannot be correlated to anything.
+			if *f.OK || f.Error == "" {
+				return fmt.Errorf("acp: result without id must be a failure with an error")
+			}
 		}
 	case FramePong:
 		if f.Nonce == "" {
@@ -346,6 +362,16 @@ func (f Frame) Validate() error {
 		}
 	default:
 		return fmt.Errorf("acp: unknown frame type %q", f.Type)
+	}
+	return nil
+}
+
+// validateUnitStatus reports whether u carries one of the five statuses. A
+// unit's status is protocol data, so an unknown or missing one is malformed
+// rather than something bastion renders as known.
+func validateUnitStatus(u Unit) error {
+	if !u.Status.Valid() {
+		return fmt.Errorf("acp: unit %q has status %q, want one of the five", u.ID, u.Status)
 	}
 	return nil
 }

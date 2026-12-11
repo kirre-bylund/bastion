@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -12,6 +13,16 @@ import (
 	"github.com/coder/websocket"
 	"github.com/kirre-bylund/bastion/internal/acp"
 )
+
+// errConnClosed reports a connection that ended before the operation could
+// complete. It is distinct from a refusal, so a caller can tell "the node went
+// away" from "the node said no".
+var errConnClosed = errors.New("server: connection closed")
+
+// errNotOwner reports a frame from a connection that is no longer the node's
+// live one. A replacement has installed itself, so the old socket may read
+// frames but may not touch the node.
+var errNotOwner = errors.New("server: connection is no longer the node's live connection")
 
 // Handler returns the HTTP handler for the control plane. It serves one
 // WebSocket per connector at /connect.
@@ -24,22 +35,87 @@ func (h *Hub) Handler() http.Handler {
 // conn is one live connector connection.
 type conn struct {
 	ws     *websocket.Conn
+	ctx    context.Context
 	cancel context.CancelFunc
 
-	// writeMu serializes frames so they reach the wire in the order bastion
-	// produced them.
-	writeMu   sync.Mutex
+	// writeToken is a one-slot semaphore standing in for a mutex. Unlike a
+	// mutex, acquiring it can be raced against ctx and done, so a caller whose
+	// deadline expires is not stuck behind a connector that stopped reading.
+	writeToken chan struct{}
+
+	// ready is closed once the startup frames are on the wire. A connection is
+	// not dispatchable before that: welcome must be the first frame bastion
+	// sends, and a command that overtook it would break the handshake.
+	ready chan struct{}
+
+	// done is closed when the connection closes, from either side. Waiters
+	// observe it so a dead connection cannot strand them.
+	done chan struct{}
+
+	// resetBaseline is true when bastion asked for a snapshot in welcome: that
+	// snapshot is a fresh baseline, so its seq may legitimately be behind the
+	// cursor. It is consumed by that first snapshot so a mid-session regression
+	// is still rejected.
+	resetBaseline bool
+
 	closeOnce sync.Once
 }
 
+func newConn(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn) *conn {
+	return &conn{
+		ws:         ws,
+		ctx:        ctx,
+		cancel:     cancel,
+		writeToken: make(chan struct{}, 1),
+		ready:      make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+}
+
+// write sends one frame. Serialization is context-aware at both ends: a caller
+// waiting for the wire and a write blocked on the socket are both bounded by
+// ctx and by the connection's lifetime.
 func (c *conn) write(ctx context.Context, f acp.Frame) error {
 	raw, err := json.Marshal(f)
 	if err != nil {
 		return fmt.Errorf("server: marshal frame: %w", err)
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return c.ws.Write(ctx, websocket.MessageText, raw)
+
+	select {
+	case c.writeToken <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return errConnClosed
+	}
+	defer func() { <-c.writeToken }()
+
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	// Closing the connection must unblock a write parked on a peer that stopped
+	// reading, whatever context the caller supplied.
+	stop := context.AfterFunc(c.ctx, wcancel)
+	defer stop()
+
+	return c.ws.Write(wctx, websocket.MessageText, raw)
+}
+
+// markReady publishes the connection as dispatchable. It is called once, after
+// welcome and any replay are written.
+func (c *conn) markReady() { close(c.ready) }
+
+// waitReady blocks until the startup frames are written. A caller racing the
+// handshake waits; a caller whose handshake dies gets errConnClosed rather than
+// waiting forever.
+func (c *conn) waitReady(ctx context.Context) error {
+	select {
+	case <-c.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return errConnClosed
+	}
 }
 
 func (c *conn) close() {
@@ -47,6 +123,7 @@ func (c *conn) close() {
 		// Cancel first: it unblocks any write in flight, so close cannot wait on
 		// a peer that stopped reading.
 		c.cancel()
+		close(c.done)
 		_ = c.ws.Close(websocket.StatusNormalClosure, "")
 	})
 }
@@ -78,7 +155,7 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.SetReadLimit(h.cfg.MaxFrameBytes)
 	ctx, cancel := context.WithCancel(r.Context())
-	c := &conn{ws: ws, cancel: cancel}
+	c := newConn(ctx, cancel, ws)
 	defer c.close()
 	defer cancel()
 
@@ -120,6 +197,10 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	n.stale = false
 	n.missed = 0
 	replay, needSnapshot := n.resume(hello.Since)
+	// The connection is installed but not ready: SendCommand waits for the
+	// startup frames rather than racing them onto the wire. A snapshot bastion
+	// asked for is a new baseline even when its seq is behind the cursor.
+	c.resetBaseline = needSnapshot
 	n.conn = c
 	n.mu.Unlock()
 
@@ -147,8 +228,9 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	c.markReady()
 
-	go h.pingLoop(ctx, nodeID, c)
+	go h.pingLoop(ctx, nodeID, n, c)
 	h.readLoop(ctx, nodeID, n, c)
 	h.disconnect(nodeID, c)
 }
@@ -161,11 +243,16 @@ func (h *Hub) disconnect(nodeID string, c *conn) {
 		n.mu.Lock()
 		if n.conn == c {
 			n.conn = nil
+			// The socket dropped without two missed pings to lean on. Without
+			// this the cached units would stay known and working forever, which
+			// is exactly the lie 0004's stale rule exists to prevent.
+			n.stale = true
 		}
 		n.mu.Unlock()
 	}
 	c.close()
 }
+
 func readFrame(ctx context.Context, ws *websocket.Conn) (acp.Frame, error) {
 	_, raw, err := ws.Read(ctx)
 	if err != nil {
@@ -185,6 +272,11 @@ func (h *Hub) readLoop(ctx context.Context, nodeID string, n *nodeState, c *conn
 			return
 		}
 		if err := h.handleFrame(ctx, nodeID, n, c, f); err != nil {
+			// A retired connection has nothing to say and no one to say it to:
+			// its reply would only race the live session's frames.
+			if errors.Is(err, errNotOwner) {
+				continue
+			}
 			_ = c.write(ctx, acp.NewResultFrame(f.ID, false, err.Error()))
 		}
 	}
@@ -197,34 +289,50 @@ func (h *Hub) handleFrame(ctx context.Context, nodeID string, n *nodeState, c *c
 			return err
 		}
 		n.mu.Lock()
-		n.applySnapshot(f)
+		// The ownership check and the mutation share one lock, so a connection
+		// retired between reading the frame and taking the lock cannot apply its
+		// stale view over the live session's.
+		if n.conn != c {
+			n.mu.Unlock()
+			return errNotOwner
+		}
+		err := n.applySnapshot(f, c)
 		n.mu.Unlock()
-		return nil
+		return err
 
 	case acp.FrameEvent:
 		if err := f.Validate(); err != nil {
 			return err
 		}
 		n.mu.Lock()
+		if n.conn != c {
+			n.mu.Unlock()
+			return errNotOwner
+		}
 		err := n.applyEvent(f, h.cfg.ReplayWindow)
 		n.mu.Unlock()
 		if err != nil {
 			return err
 		}
+		// A retry is acknowledged even when it was already applied: the
+		// connector needs to know its event is durable, not that it was novel.
 		return c.write(ctx, acp.NewAckFrame(f.SeqValue()))
 
 	case acp.FrameResult:
 		if err := f.Validate(); err != nil {
 			return err
 		}
-		n.resolveResult(f)
-		return nil
+		return n.resolveResult(f, c)
 
 	case acp.FramePong:
 		if err := f.Validate(); err != nil {
 			return err
 		}
 		n.mu.Lock()
+		if n.conn != c {
+			n.mu.Unlock()
+			return errNotOwner
+		}
 		n.missed = 0
 		n.stale = false
 		n.mu.Unlock()
@@ -239,13 +347,9 @@ func (h *Hub) handleFrame(ctx context.Context, nodeID string, n *nodeState, c *c
 }
 
 // pingLoop pings every PingInterval. Two missed pings mark the node stale.
-func (h *Hub) pingLoop(ctx context.Context, nodeID string, c *conn) {
+func (h *Hub) pingLoop(ctx context.Context, nodeID string, n *nodeState, c *conn) {
 	ticker := time.NewTicker(h.cfg.PingInterval)
 	defer ticker.Stop()
-
-	h.mu.Lock()
-	n := h.nodes[nodeID]
-	h.mu.Unlock()
 
 	for {
 		select {
@@ -255,6 +359,12 @@ func (h *Hub) pingLoop(ctx context.Context, nodeID string, c *conn) {
 		}
 
 		n.mu.Lock()
+		// A retired connection must not count pings against the node that
+		// replaced it, and must not clear its stale mark either.
+		if n.conn != c {
+			n.mu.Unlock()
+			return
+		}
 		// missed counts pings that went unanswered for a full interval. Two of
 		// those is the 0004 rule: a silent connector is a cue to look.
 		if n.missed >= 2 {
