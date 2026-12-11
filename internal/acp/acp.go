@@ -164,6 +164,31 @@ type Message struct {
 	At    time.Time `json:"at"`
 }
 
+// UnmarshalJSON requires an explicit seq.
+//
+// A message without one, or with a null one, would decode as Seq 0. Two such
+// events at different envelope sequences would both be acknowledged and advance
+// the cursor, while appendMessage replaced the first with the second because
+// both have identity 0; a corrected retry would then look already applied. An
+// explicit zero is still a valid seq, so presence is what is checked, not the
+// value.
+func (m *Message) UnmarshalJSON(b []byte) error {
+	type plain Message
+	var aux struct {
+		plain
+		Seq *uint64 `json:"seq"`
+	}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	if aux.Seq == nil {
+		return fmt.Errorf("acp: message without seq")
+	}
+	*m = Message(aux.plain)
+	m.Seq = *aux.Seq
+	return nil
+}
+
 // Gone is the object of a gone event: the id of what disappeared.
 type Gone struct {
 	ID string `json:"id"`

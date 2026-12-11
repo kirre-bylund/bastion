@@ -160,7 +160,14 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	// The first frame must be hello. Anything else is a protocol error.
-	hello, err := readFrame(ctx, ws)
+	//
+	// The read is bounded by the startup timeout: a connector that upgrades and
+	// then stalls would otherwise hold its socket and handler forever. The
+	// heartbeat has not started and the connection is not yet registered, so no
+	// other connection for the node could retire it.
+	hctx, hcancel := context.WithTimeout(ctx, h.cfg.StartupTimeout)
+	hello, err := readFrame(hctx, ws)
+	hcancel()
 	if err != nil {
 		return
 	}
@@ -196,6 +203,7 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	n.node = *hello.Node
 	n.stale = false
 	n.missed = 0
+	n.outstanding = map[string]struct{}{}
 	replay, needSnapshot := n.resume(hello.Since)
 	// The connection is installed but not ready: SendCommand waits for the
 	// startup frames rather than racing them onto the wire. A snapshot bastion
@@ -206,6 +214,15 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// cached units stay unknown until that snapshot arrives. Clearing stale
 	// alone would republish the previous connection's working units as known.
 	n.awaitingBaseline = needSnapshot
+	if needSnapshot {
+		// Asking for a baseline invalidates resumability. If this connection
+		// drops before supplying it, the old baseline is no longer one bastion
+		// can vouch for: a later reconnect with a cursor in the old replay
+		// window must not be accepted as a resume, or it would clear
+		// awaitingBaseline and expose cached units the requested snapshot never
+		// confirmed. applySnapshot restores it.
+		n.synced = false
+	}
 	n.conn = c
 	n.mu.Unlock()
 
@@ -346,6 +363,15 @@ func (h *Hub) handleFrame(ctx context.Context, nodeID string, n *nodeState, c *c
 			n.mu.Unlock()
 			return errNotOwner
 		}
+		// Only a pong that answers an outstanding ping proves the connector is
+		// alive. A repeated, old or unrelated nonce must not clear the miss
+		// counter: otherwise a connector that answers nothing current could
+		// keep its units looking known by replaying one stale pong.
+		if _, ok := n.outstanding[f.Nonce]; !ok {
+			n.mu.Unlock()
+			return nil
+		}
+		delete(n.outstanding, f.Nonce)
 		n.missed = 0
 		n.stale = false
 		n.mu.Unlock()
@@ -391,7 +417,15 @@ func (h *Hub) pingLoop(ctx context.Context, nodeID string, n *nodeState, c *conn
 			n.stale = true
 		}
 		n.missed++
-		nonce := fmt.Sprintf("%s-%d", nodeID, n.missed)
+		// The nonce comes from a counter that never resets, so a nonce is never
+		// reused and a late pong cannot answer a later ping. Only a nonce that
+		// is still outstanding counts as an answer.
+		n.pingID++
+		nonce := fmt.Sprintf("%s-%d", nodeID, n.pingID)
+		if n.outstanding == nil {
+			n.outstanding = map[string]struct{}{}
+		}
+		n.outstanding[nonce] = struct{}{}
 		n.mu.Unlock()
 
 		wctx, wcancel := context.WithTimeout(ctx, h.cfg.PingTimeout)

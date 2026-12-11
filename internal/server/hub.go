@@ -107,8 +107,10 @@ type nodeState struct {
 	messages []acp.Message
 	seq      uint64
 
-	// log holds the events after the oldest seq bastion can still replay.
-	log []acp.Frame
+	// log holds the events after the oldest seq bastion can still replay. It is
+	// a ring: once the window is full, appending overwrites the oldest slot
+	// instead of copying the whole retained window on every event.
+	log replayLog
 
 	// floor is the last seq bastion can no longer replay from: the seq of the
 	// snapshot that established the baseline, or of the last event evicted from
@@ -133,6 +135,15 @@ type nodeState struct {
 	stale  bool
 	missed int
 
+	// pingID is the monotonic heartbeat counter. It never resets, so a nonce is
+	// never reused and a late pong can never be mistaken for the answer to a
+	// later ping.
+	pingID uint64
+	// outstanding holds the nonces of pings that have not been answered yet.
+	// Only a pong matching one of them proves the connector is alive; any other
+	// pong is stale or unrelated and must not clear the miss counter.
+	outstanding map[string]struct{}
+
 	// replayed is the seqs bastion replayed on the last resume, for tests and
 	// for the view.
 	replayed []uint64
@@ -146,9 +157,10 @@ func (h *Hub) node(id string) *nodeState {
 	n, ok := h.nodes[id]
 	if !ok {
 		n = &nodeState{
-			units:   map[string]acp.Unit{},
-			asks:    map[string]acp.Ask{},
-			pending: map[string]chan acp.Frame{},
+			units:       map[string]acp.Unit{},
+			asks:        map[string]acp.Ask{},
+			pending:     map[string]chan acp.Frame{},
+			outstanding: map[string]struct{}{},
 		}
 		h.nodes[id] = n
 	}
@@ -278,6 +290,58 @@ func (h *Hub) Connected(id string) bool {
 	return n.conn != nil
 }
 
+// replayLog is the retained event window: a ring buffer of frames, oldest
+// first. Once it is full, appending overwrites the oldest slot and advances the
+// start, so an event costs one frame copy rather than a copy of the whole
+// window. With the default window the old slice copy was 512 frame copies per
+// event, held under the node lock.
+type replayLog struct {
+	buf   []acp.Frame
+	start int
+	n     int
+}
+
+// append adds f, evicting the oldest frame when the window is full. It returns
+// the evicted frame and whether one was evicted.
+func (l *replayLog) append(f acp.Frame, window int) (acp.Frame, bool) {
+	if window <= 0 {
+		return acp.Frame{}, false
+	}
+	if len(l.buf) < window {
+		l.buf = append(l.buf, f)
+		l.n++
+		return acp.Frame{}, false
+	}
+	evicted := l.buf[l.start]
+	l.buf[l.start] = f
+	l.start = (l.start + 1) % len(l.buf)
+	return evicted, true
+}
+
+// reset drops every retained frame.
+func (l *replayLog) reset() {
+	l.buf = nil
+	l.start = 0
+	l.n = 0
+}
+
+// len returns the number of retained frames.
+func (l *replayLog) len() int { return l.n }
+
+// oldest returns the oldest retained frame.
+func (l *replayLog) oldest() acp.Frame { return l.buf[l.start] }
+
+// after calls fn for every retained frame whose seq is greater than cursor, in
+// seq order.
+func (l *replayLog) after(cursor uint64, fn func(acp.Frame)) {
+	for i := 0; i < l.n; i++ {
+		f := l.buf[(l.start+i)%len(l.buf)]
+		if f.SeqValue() > cursor {
+			fn(f)
+		}
+	}
+}
+
 // held reports whether bastion can replay everything after cursor. If it can,
 // a reconnect needs no snapshot.
 func (n *nodeState) held(cursor uint64) bool {
@@ -307,12 +371,10 @@ func (n *nodeState) resume(cursor *uint64) (replay []acp.Frame, needSnapshot boo
 	if !n.held(*cursor) {
 		return nil, true
 	}
-	for _, f := range n.log {
-		if f.SeqValue() > *cursor {
-			replay = append(replay, f)
-			n.replayed = append(n.replayed, f.SeqValue())
-		}
-	}
+	n.log.after(*cursor, func(f acp.Frame) {
+		replay = append(replay, f)
+		n.replayed = append(n.replayed, f.SeqValue())
+	})
 	return replay, false
 }
 
@@ -347,7 +409,7 @@ func (n *nodeState) applySnapshot(f acp.Frame, c *conn) error {
 	n.messages = append([]acp.Message(nil), f.Messages...)
 	sort.Slice(n.messages, func(i, j int) bool { return n.messages[i].Seq < n.messages[j].Seq })
 	n.seq = *f.Seq
-	n.log = nil
+	n.log.reset()
 	// The snapshot is the new baseline: nothing before its seq can be replayed,
 	// and everything after it will be logged.
 	n.floor = *f.Seq
@@ -386,13 +448,11 @@ func (n *nodeState) applyEvent(f acp.Frame, window int) error {
 		delete(n.asks, v.ID)
 	}
 	n.seq = *f.Seq
-	n.log = append(n.log, f)
-	if len(n.log) > window {
+	if evicted, ok := n.log.append(f, window); ok {
 		// The evicted event is the new floor: a cursor at its seq is still
 		// held, because everything after it is retained, but a cursor below it
 		// may be missing an event that is gone.
-		n.floor = n.log[0].SeqValue()
-		n.log = append([]acp.Frame(nil), n.log[len(n.log)-window:]...)
+		n.floor = evicted.SeqValue()
 	}
 	return nil
 }
