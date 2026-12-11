@@ -188,7 +188,7 @@ func TestStartupReplayBoundedByTimeout(t *testing.T) {
 			n.mu.Unlock()
 			t.Fatalf("build event: %v", err)
 		}
-		n.log = append(n.log, f)
+		n.log.append(f, 4096)
 	}
 	n.mu.Unlock()
 
