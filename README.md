@@ -43,4 +43,14 @@ bastion  (always-on host, the only thing with an inbound port)
 
 ## Status
 
-Design. No code yet. The decisions in `docs/decisions/` are the specification.
+Design, and the first slice of code: the ACP wire and the control plane.
+
+| Package | What |
+| --- | --- |
+| `internal/acp` | the wire: the four objects, five statuses, five capabilities, nine frames, `acp/1` |
+| `internal/server` | the control plane: `/connect`, token auth, handshake, ingest, resume, ping, command dispatch |
+
+`go test ./...` covers both, including a fake connector that speaks ACP so the
+server is testable without `dm`.
+
+The decisions in `docs/decisions/` are the specification.

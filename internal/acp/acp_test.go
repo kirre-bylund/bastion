@@ -1,0 +1,213 @@
+package acp
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+)
+
+func roundTrip(t *testing.T, f Frame) Frame {
+	t.Helper()
+	raw, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got Frame
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatalf("validate after round trip: %v", err)
+	}
+	return got
+}
+
+func TestFrameRoundTrip(t *testing.T) {
+	at := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+	since := uint64(41)
+	seq := uint64(42)
+
+	node := Node{
+		ID:           "laptop",
+		Kind:         "dm",
+		Label:        "Erik's laptop",
+		Host:         "Eriks-Laptop",
+		Capabilities: []Capability{CapReport, CapAnswer, CapMessage, CapSpawn, CapFocus},
+		Meta:         map[string]any{"region": "eu"},
+	}
+	unit := Unit{ID: "w1p1", Label: "pi · my-agent-env", Status: StatusWorking, Detail: "running go test", Meta: map[string]any{"branch": "main"}}
+	ask := Ask{
+		ID:      "a1",
+		Unit:    "w1p1",
+		Title:   "Which base do we branch from?",
+		Created: at,
+		Questions: []Question{{
+			Header:   "base",
+			Question: "Which base do we branch from?",
+			Options: []Option{
+				{Label: "main", Description: "the default branch"},
+				{Label: "release/0.5", Description: "the shipped line"},
+			},
+		}},
+	}
+	msg := Message{Seq: 41, Key: "lane/provision/w3", State: "blocked", Body: "token does not exist in the vault", At: at}
+
+	event, err := NewEventFrame(seq, EventUnit, unit)
+	if err != nil {
+		t.Fatalf("event frame: %v", err)
+	}
+	gone, err := NewEventFrame(seq, EventGone, Gone{ID: "w1p1"})
+	if err != nil {
+		t.Fatalf("gone frame: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		in   Frame
+	}{
+		{"hello", NewHelloFrame(Version, node, &since)},
+		{"hello without since", NewHelloFrame(Version, node, nil)},
+		{"welcome", NewWelcomeFrame("laptop", at, Limits{MaxFrameBytes: 1 << 20, PingIntervalMS: 30000, ReplayWindow: 512}, false)},
+		{"snapshot", NewSnapshotFrame([]Unit{unit}, []Ask{ask}, []Message{msg}, seq)},
+		{"event unit", event},
+		{"event gone", gone},
+		{"result ok", NewResultFrame("c1", true, "")},
+		{"result refused", NewResultFrame("c2", false, "capability not declared: spawn")},
+		{"command", NewCommandFrame(Command{ID: "c3", Action: ActionAnswer, Target: "a1", Args: json.RawMessage(`{"items":["main"]}`)})},
+		{"ping", NewPingFrame("n1")},
+		{"pong", NewPongFrame("n1")},
+		{"ack", NewAckFrame(seq)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := roundTrip(t, tc.in)
+			if got.Type != tc.in.Type {
+				t.Fatalf("type = %q, want %q", got.Type, tc.in.Type)
+			}
+			if tc.in.Seq != nil && got.SeqValue() != *tc.in.Seq {
+				t.Fatalf("seq = %d, want %d", got.SeqValue(), *tc.in.Seq)
+			}
+			if tc.in.OK != nil && (got.OK == nil || *got.OK != *tc.in.OK) {
+				t.Fatalf("ok = %v, want %v", got.OK, *tc.in.OK)
+			}
+			if tc.in.Snapshot != nil && (got.Snapshot == nil || *got.Snapshot != *tc.in.Snapshot) {
+				t.Fatalf("snapshot = %v, want %v", got.Snapshot, *tc.in.Snapshot)
+			}
+		})
+	}
+
+	// The objects themselves survive a round trip unchanged.
+	raw, err := json.Marshal(node)
+	if err != nil {
+		t.Fatalf("marshal node: %v", err)
+	}
+	var gotNode Node
+	if err := json.Unmarshal(raw, &gotNode); err != nil {
+		t.Fatalf("unmarshal node: %v", err)
+	}
+	if gotNode.ID != node.ID || gotNode.Kind != node.Kind || len(gotNode.Capabilities) != len(node.Capabilities) {
+		t.Fatalf("node round trip = %+v, want %+v", gotNode, node)
+	}
+	if !gotNode.HasCapability(CapSpawn) {
+		t.Fatalf("node lost its spawn capability")
+	}
+}
+
+func TestDecodeObject(t *testing.T) {
+	unit := Unit{ID: "w1p1", Status: StatusBlocked}
+	f, err := NewEventFrame(7, EventUnit, unit)
+	if err != nil {
+		t.Fatalf("event frame: %v", err)
+	}
+	obj, err := f.DecodeObject()
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	got, ok := obj.(Unit)
+	if !ok {
+		t.Fatalf("decoded %T, want acp.Unit", obj)
+	}
+	if got.ID != unit.ID || got.Status != unit.Status {
+		t.Fatalf("decoded %+v, want %+v", got, unit)
+	}
+
+	bad := Frame{Type: FrameEvent, Kind: EventUnit, Object: json.RawMessage(`"not an object"`)}
+	if _, err := bad.DecodeObject(); err == nil {
+		t.Fatal("expected an error decoding a non-object unit")
+	}
+}
+
+func TestStatusAndCapabilityValid(t *testing.T) {
+	for _, s := range []Status{StatusIdle, StatusWorking, StatusBlocked, StatusDone, StatusError} {
+		if !s.Valid() {
+			t.Fatalf("%q should be valid", s)
+		}
+	}
+	if Status("stale").Valid() {
+		t.Fatal("stale is a bastion-side liveness mark, not a unit status")
+	}
+	for _, c := range []Capability{CapReport, CapAnswer, CapMessage, CapSpawn, CapFocus} {
+		if !c.Valid() {
+			t.Fatalf("%q should be valid", c)
+		}
+	}
+	if Capability("teleport").Valid() {
+		t.Fatal("teleport is not a capability")
+	}
+}
+
+func TestActionCapability(t *testing.T) {
+	want := map[Action]Capability{
+		ActionAnswer:  CapAnswer,
+		ActionMessage: CapMessage,
+		ActionSpawn:   CapSpawn,
+		ActionFocus:   CapFocus,
+	}
+	for action, capability := range want {
+		got, err := action.Capability()
+		if err != nil {
+			t.Fatalf("%q: %v", action, err)
+		}
+		if got != capability {
+			t.Fatalf("%q needs %q, got %q", action, capability, got)
+		}
+	}
+	if _, err := Action("teleport").Capability(); err == nil {
+		t.Fatal("expected an error for an unknown action")
+	}
+}
+
+func TestParseVersion(t *testing.T) {
+	major, err := ParseVersion(Version)
+	if err != nil {
+		t.Fatalf("parse %q: %v", Version, err)
+	}
+	if major != Major {
+		t.Fatalf("major = %d, want %d", major, Major)
+	}
+	if _, err := ParseVersion("acp/2"); err != nil {
+		t.Fatalf("acp/2 should parse: %v", err)
+	}
+	for _, bad := range []string{"", "acp", "acp/", "acp/x", "dm/1", "acp/-1"} {
+		if _, err := ParseVersion(bad); err == nil {
+			t.Fatalf("expected an error for %q", bad)
+		}
+	}
+}
+
+func TestValidateRejectsIncompleteFrames(t *testing.T) {
+	cases := map[string]Frame{
+		"hello without protocol": {Type: FrameHello, Node: &Node{ID: "n"}},
+		"hello without node":     {Type: FrameHello, Protocol: Version},
+		"event without seq":      {Type: FrameEvent, Kind: EventUnit, Object: json.RawMessage(`{"id":"u"}`)},
+		"result without ok":      {Type: FrameResult, ID: "c1"},
+		"command unknown action": {Type: FrameCommand, ID: "c1", Action: "teleport"},
+		"unknown frame":          {Type: "telepathy"},
+	}
+	for name, f := range cases {
+		if err := f.Validate(); err == nil {
+			t.Fatalf("%s: expected an error", name)
+		}
+	}
+}
