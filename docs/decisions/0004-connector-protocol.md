@@ -257,6 +257,17 @@ The `welcome` frame therefore carries a `snapshot` boolean: `false` means resume
 `true` means send one. The first draft said "asks for a snapshot" without naming
 a field, which left the connector guessing.
 
+**Ingestion is idempotent.** A seq at or below the cursor was already delivered,
+so it is acknowledged and ignored: it neither changes state nor enters the replay
+log a second time. A retried event must not rewind state that a later seq already
+moved.
+
+**A snapshot may not regress.** A snapshot behind the cursor is refused, because
+applying it would leave the state of an earlier seq while still advertising the
+later cursor as a resumable baseline. The one exception is the snapshot `bastion`
+asked for in `welcome`: that is a new baseline, so its seq may be behind and the
+cursor moves with it.
+
 **Heartbeat.** `bastion` pings every 30s. A node that misses two pings is marked
 `stale` and its units are shown as unknown, not as `working`. This is the
 "never block longer than 90 seconds" rule applied to the control plane: a silent
@@ -267,6 +278,12 @@ describe its work; `stale` is a `bastion`-side liveness mark about the
 connection. A stale node's units render as `Unknown`, which is a rendering
 decision, not a protocol value. Adding a sixth status would have let the control
 plane lie about what the connector said.
+
+A dropped socket is stale immediately. Waiting for two missed pings assumes the
+pings can still be sent; when the connection is gone they cannot, so the miss
+counter would never reach two and the cached units would keep looking known and
+working behind a connection that no longer exists. The stale mark on disconnect
+is the same verdict the heartbeat reaches, arrived at sooner.
 
 **Disconnect.** A dropped connection changes nothing on the connector's side.
 Units keep running, asks stay open in the local state file, and the connector
@@ -279,6 +296,18 @@ the cursor is treated as not held and a snapshot is requested. The bound is
 announced in `welcome.limits` so a connector can reason about it rather than
 discover it.
 
+**Handshake ordering.** `welcome` is the first frame `bastion` sends on a
+connection. A connection becomes dispatchable only after `welcome` and any
+replay are on the wire, so a command issued during a reconnect waits for the
+handshake rather than overtaking it. A command whose connection closes before
+its result arrives fails rather than waiting for a result that can no longer
+come.
+
+**One connector, one owner.** A node has one live connection. A replacement
+retires the previous one, and frames read from the retired socket are discarded:
+they describe a session that is no longer the node's, so they may not mutate its
+state or answer its commands. The ownership check is made under the same lock as
+the mutation.
 ### Versioning
 
 `hello.protocol` is `acp/1`. `bastion` refuses a major version it does not speak
