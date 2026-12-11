@@ -201,6 +201,11 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// startup frames rather than racing them onto the wire. A snapshot bastion
 	// asked for is a new baseline even when its seq is behind the cursor.
 	c.resetBaseline = needSnapshot
+	// Synchronization is tracked apart from liveness. A reconnect that needs a
+	// snapshot has no baseline for the session it is now talking to, so the
+	// cached units stay unknown until that snapshot arrives. Clearing stale
+	// alone would republish the previous connection's working units as known.
+	n.awaitingBaseline = needSnapshot
 	n.conn = c
 	n.mu.Unlock()
 
@@ -215,7 +220,15 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 		PingIntervalMS: int(h.cfg.PingInterval / time.Millisecond),
 		ReplayWindow:   h.cfg.ReplayWindow,
 	}
-	if err := c.write(ctx, acp.NewWelcomeFrame(nodeID, h.cfg.Now(), limits, needSnapshot)); err != nil {
+
+	// The welcome and replay writes are bounded. A peer that stops reading a
+	// large replay would otherwise park here forever, after stale was cleared
+	// and before the heartbeat starts, leaving cached units looking known with
+	// nothing watching the socket.
+	sctx, scancel := context.WithTimeout(ctx, h.cfg.StartupTimeout)
+	defer scancel()
+
+	if err := c.write(sctx, acp.NewWelcomeFrame(nodeID, h.cfg.Now(), limits, needSnapshot)); err != nil {
 		h.disconnect(nodeID, c)
 		return
 	}
@@ -223,7 +236,7 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Resume replays from the cursor and asks for no snapshot. A fresh connect
 	// asks for one.
 	for _, f := range replay {
-		if err := c.write(ctx, f); err != nil {
+		if err := c.write(sctx, f); err != nil {
 			h.disconnect(nodeID, c)
 			return
 		}
@@ -347,6 +360,13 @@ func (h *Hub) handleFrame(ctx context.Context, nodeID string, n *nodeState, c *c
 }
 
 // pingLoop pings every PingInterval. Two missed pings mark the node stale.
+//
+// Liveness is counted on the tick, before the write, so a write that stalls
+// cannot suppress the stale verdict. The write itself is bounded by
+// PingTimeout: a ping that cannot reach a peer within one interval is a socket
+// that is not draining, which 0004 already calls stale. Disconnecting on that
+// failure reaches the same verdict sooner, and it is why the miss counter can
+// actually reach two instead of parking forever behind a held writeToken.
 func (h *Hub) pingLoop(ctx context.Context, nodeID string, n *nodeState, c *conn) {
 	ticker := time.NewTicker(h.cfg.PingInterval)
 	defer ticker.Stop()
@@ -374,7 +394,11 @@ func (h *Hub) pingLoop(ctx context.Context, nodeID string, n *nodeState, c *conn
 		nonce := fmt.Sprintf("%s-%d", nodeID, n.missed)
 		n.mu.Unlock()
 
-		if err := c.write(ctx, acp.NewPingFrame(nonce)); err != nil {
+		wctx, wcancel := context.WithTimeout(ctx, h.cfg.PingTimeout)
+		err := c.write(wctx, acp.NewPingFrame(nonce))
+		wcancel()
+		if err != nil {
+			h.disconnect(nodeID, c)
 			return
 		}
 	}

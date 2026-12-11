@@ -19,6 +19,13 @@ type Config struct {
 	ReplayWindow int
 	// MaxFrameBytes is the largest frame bastion will read.
 	MaxFrameBytes int64
+	// StartupTimeout bounds the welcome and replay writes. A peer that stops
+	// reading a large replay must not hold the connection open with no
+	// heartbeat running.
+	StartupTimeout time.Duration
+	// PingTimeout bounds one heartbeat write. A write that cannot complete is
+	// a socket that is not draining, which 0004 already calls stale.
+	PingTimeout time.Duration
 	// Now is the clock, for tests.
 	Now func() time.Time
 }
@@ -26,10 +33,12 @@ type Config struct {
 // DefaultConfig returns the values 0004 specifies.
 func DefaultConfig() Config {
 	return Config{
-		PingInterval:  30 * time.Second,
-		ReplayWindow:  512,
-		MaxFrameBytes: 1 << 20,
-		Now:           time.Now,
+		PingInterval:   30 * time.Second,
+		ReplayWindow:   512,
+		MaxFrameBytes:  1 << 20,
+		StartupTimeout: 30 * time.Second,
+		PingTimeout:    30 * time.Second,
+		Now:            time.Now,
 	}
 }
 
@@ -43,6 +52,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxFrameBytes <= 0 {
 		c.MaxFrameBytes = d.MaxFrameBytes
+	}
+	if c.StartupTimeout <= 0 {
+		c.StartupTimeout = d.StartupTimeout
+	}
+	if c.PingTimeout <= 0 {
+		c.PingTimeout = d.PingTimeout
 	}
 	if c.Now == nil {
 		c.Now = d.Now
@@ -95,10 +110,24 @@ type nodeState struct {
 	// log holds the events after the oldest seq bastion can still replay.
 	log []acp.Frame
 
+	// floor is the last seq bastion can no longer replay from: the seq of the
+	// snapshot that established the baseline, or of the last event evicted from
+	// the log. A cursor at or above it is resumable. Deriving the floor from
+	// oldest-1 assumed contiguous seqs, which the protocol does not require:
+	// after snapshot 40 and event 42, a cursor of 40 is fully held.
+	floor uint64
+
 	// synced is true once bastion has a baseline for the node: a snapshot it
 	// received. Without a baseline there is nothing to resume onto, so a
 	// reconnect must ask for a snapshot even when the cursor looks held.
 	synced bool
+
+	// awaitingBaseline is true when the live connection was asked for a
+	// snapshot and has not delivered it yet. It is synchronization, not
+	// liveness: the cached units describe a session bastion can no longer
+	// vouch for, so they stay unknown until the requested baseline arrives.
+	// A pong proves the socket is alive, not that the state is current.
+	awaitingBaseline bool
 
 	conn   *conn
 	stale  bool
@@ -165,7 +194,11 @@ func (h *Hub) Units(id string) []UnitView {
 	out := make([]UnitView, 0, len(n.units))
 	for _, u := range n.units {
 		v := UnitView{Unit: u}
-		if n.stale {
+		// Unknown covers two different reasons a unit is not a verdict: the
+		// heartbeat says the connector is silent, or the connection has not
+		// yet delivered the baseline it was asked for. Either way the cached
+		// status describes a session bastion cannot vouch for.
+		if n.stale || n.awaitingBaseline {
 			v.Unknown = true
 			v.Status = ""
 		}
@@ -258,14 +291,10 @@ func (n *nodeState) held(cursor uint64) bool {
 		// a gap bastion cannot fill from its log.
 		return false
 	}
-	if len(n.log) == 0 {
-		return cursor == n.seq
-	}
-	oldest := n.log[0].SeqValue()
-	if oldest == 0 {
-		return cursor == n.seq
-	}
-	return cursor >= oldest-1
+	// The floor is the last seq bastion cannot replay from, recorded when a
+	// snapshot reset the log or an event fell out of it. A cursor at the floor
+	// is held: everything after it is still in the log.
+	return cursor >= n.floor
 }
 
 // resume prepares the node for a reconnect at cursor. It returns the events
@@ -319,7 +348,11 @@ func (n *nodeState) applySnapshot(f acp.Frame, c *conn) error {
 	sort.Slice(n.messages, func(i, j int) bool { return n.messages[i].Seq < n.messages[j].Seq })
 	n.seq = *f.Seq
 	n.log = nil
+	// The snapshot is the new baseline: nothing before its seq can be replayed,
+	// and everything after it will be logged.
+	n.floor = *f.Seq
 	n.synced = true
+	n.awaitingBaseline = false
 	return nil
 }
 
@@ -355,20 +388,27 @@ func (n *nodeState) applyEvent(f acp.Frame, window int) error {
 	n.seq = *f.Seq
 	n.log = append(n.log, f)
 	if len(n.log) > window {
+		// The evicted event is the new floor: a cursor at its seq is still
+		// held, because everything after it is retained, but a cursor below it
+		// may be missing an event that is gone.
+		n.floor = n.log[0].SeqValue()
 		n.log = append([]acp.Frame(nil), n.log[len(n.log)-window:]...)
 	}
 	return nil
 }
 
+// appendMessage inserts m into the retained history, which is kept sorted by
+// seq. Messages are never evicted, so a full scan and re-sort per message would
+// make sustained logging quadratic and hold n.mu for longer and longer.
 func (n *nodeState) appendMessage(m acp.Message) {
-	for i := range n.messages {
-		if n.messages[i].Seq == m.Seq {
-			n.messages[i] = m
-			return
-		}
+	i := sort.Search(len(n.messages), func(i int) bool { return n.messages[i].Seq >= m.Seq })
+	if i < len(n.messages) && n.messages[i].Seq == m.Seq {
+		n.messages[i] = m
+		return
 	}
-	n.messages = append(n.messages, m)
-	sort.Slice(n.messages, func(i, j int) bool { return n.messages[i].Seq < n.messages[j].Seq })
+	n.messages = append(n.messages, acp.Message{})
+	copy(n.messages[i+1:], n.messages[i:])
+	n.messages[i] = m
 }
 
 // SendCommand dispatches a command to a node.

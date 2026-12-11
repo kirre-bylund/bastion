@@ -251,6 +251,20 @@ cursor moves with it.
 "never block longer than 90 seconds" rule applied to the control plane: a silent
 connector is a cue to look, not a verdict.
 
+Liveness is counted on the tick, before the ping is written, and the write itself
+is bounded by a ping timeout. A write that cannot complete within that budget is
+a socket that is not draining, which is the same verdict the miss counter
+reaches; `bastion` disconnects rather than parking behind a peer that stopped
+reading. Counting before the write is what makes the counter reach two: a loop
+that only counts after a successful write would stall on the first blocked write
+and never mark the node stale.
+
+**Synchronization is not liveness.** A pong proves the socket is alive; it does
+not prove the cached state is current. When a reconnect needs a snapshot, the
+cached units stay unknown until that snapshot arrives, even while pings are
+answered. Otherwise the previous connection's `working` units would be
+republished as known before the replacement has reported anything.
+
 A dropped socket is stale immediately. Waiting for two missed pings assumes the
 pings can still be sent; when the connection is gone they cannot, so the miss
 counter would never reach two and the cached units would keep looking known and
@@ -268,6 +282,25 @@ replay are on the wire, so a command issued during a reconnect waits for the
 handshake rather than overtaking it. A command whose connection closes before
 its result arrives fails rather than waiting for a result that can no longer
 come.
+
+The welcome and replay writes are bounded by a startup timeout. A peer that
+stops reading a large replay would otherwise hold the handler open after the
+stale mark was cleared and before the heartbeat starts, leaving cached units
+looking known with nothing watching the socket. If the timeout expires the
+connection is dropped, which marks the node stale.
+
+**Replay floor.** `bastion` records the last seq it can no longer replay from:
+the seq of the snapshot that established the baseline, or of the last event
+evicted from the replay window. A cursor at or above that floor is resumable.
+The floor is recorded rather than derived from the oldest retained seq minus
+one, because seqs only grow and need not be contiguous: after snapshot 40 and
+event 42, a cursor of 40 is fully held even though 41 never existed.
+
+**Object identity.** A unit, ask or `gone` object without an id is refused on
+both ingestion paths, before any state changes. An id is the key the object is
+stored under, so a missing one would overwrite the empty-string entry and
+advance the cursor, after which a corrected retry at the same seq would look
+already applied and be ignored.
 
 **One connector, one owner.** A node has one live connection. A replacement
 retires the previous one, and frames read from the retired socket are discarded:
