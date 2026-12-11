@@ -131,12 +131,44 @@ the attach frame:
 Role: "agent", Pane: "w1p1", Input: true, Control: false
 ```
 
-and one check in `viewerReqRefused`: when the role is `agent`, `m.Target` must
-equal the pane the connection was minted for. Everything else — the allowlists,
-the refusal lines, the deny-by-default — is already written and tested.
+and a scope check: when the role is `agent`, `m.Target` must equal the pane the
+connection was minted for. Everything else — the allowlists, the refusal lines,
+the deny-by-default — is already written and tested.
 
 This is a much smaller change than 0003 originally assumed. It is a field and a
 guard, not a new authorization layer.
+
+#### The scope check is not one place — corrected after implementation
+
+The first draft of this section said "one check in `viewerReqRefused`". That is
+wrong, and the implementer caught it. `viewerReqRefused` guards `req` frames
+only; two other frame types carry a target and would have escaped:
+
+| Frame | Why it escapes a `req`-only check | Where the check belongs |
+| --- | --- | --- |
+| `keys` | a separate frame type, not a `req` | `serveKeys` |
+| `resize` | a separate frame type, not a `req` | `serveResize` — refused outright; an agent is a subscription and never sizes |
+
+There is a third hole that is not about targets at all. The stated rule was
+"every request whose `Target` is set must equal that pane", which covers
+*requests* but not *broadcasts*. A viewer's picture and byte lane is pushed, not
+requested, so an agent would have received another pane's `screen` and `bytes`
+without ever naming a target. The lane must be scoped too — `client.seesPane` —
+or the read half of the boundary is decorative.
+
+Two smaller rules the implementation had to settle:
+
+- **An empty `Target` is not a scope escape**, but it must not resolve to the
+  active window's focus either. For `keys`, an empty target resolves to the
+  agent's own pane. Otherwise an untargeted keystroke lands in whatever pane the
+  human happens to have focused.
+- **A pane-less agent attach is refused.** A scope with no pane is the whole
+  session, which is the hole the role exists to close.
+
+The general lesson, worth carrying to any future role: **a rights model that
+gates on request actions is not the same as a rights model that gates on
+targets.** The first is a list; the second is a predicate that must hold on
+every path a target can travel — request, frame type, and broadcast.
 
 ## Optionality: bastion is a view, never a dependency
 
@@ -350,8 +382,10 @@ agent.** The fork is one patch, not two.
 ### The patch
 
 **Per-pane agent role** — one field on the attach frame (`Role: "agent"`,
-`Pane: <id>`) and one target check in `viewerReqRefused`. The allowlists already
-exist; this scopes them.
+`Pane: <id>`) and a scope predicate that must hold on every path a target can
+travel: `req` actions, the `keys` and `resize` frame types, and the broadcast
+lane. The allowlists already exist; this scopes them. See §The scope check is
+not one place for the three holes the first draft missed.
 
 Everything else — registration, aggregation, the web UI, the phone, the
 connector — lives outside dm. That keeps the dependency honest: if `bastion` is
@@ -361,8 +395,10 @@ abandoned, dm still works as a plain session layer.
 
 - **The per-pane token cannot be enforced.** *Resolved:* dm already has a
   deny-by-default rights model (`viewerReads` / `viewerInputs` /
-  `viewerControls`). The change is one field on the attach frame and one target
-  check, not a new authorization layer. See §The rights model already exists.
+  `viewerControls`). The change is one field on the attach frame plus a scope
+  predicate across `req`, `keys`, `resize` and the broadcast lane — not a new
+  authorization layer. See §The rights model already exists and §The scope check
+  is not one place.
 - **`bastion` becomes a liveness dependency.** If panes stop working when
   `bastion` is down, the design has failed its own premise. Test this by killing
   `bastion` and confirming work continues. *Mitigated by design:* state is in

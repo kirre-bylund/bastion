@@ -185,13 +185,20 @@ storage, ids or limits.
 
 | Type | Payload | When |
 | --- | --- | --- |
-| `welcome` | `node_id`, `server_time`, `limits` | after `hello` |
+| `welcome` | `node_id`, `server_time`, `limits`, `snapshot` | after `hello` |
 | `command` | `id`, `action`, `target`, `args` | when the human acts |
 | `ping` | `nonce` | every 30s |
 | `ack` | `seq` | after an event |
 
+`welcome.snapshot` is a boolean: `true` means send a `snapshot` now, `false` means
+resume from `hello.since`. `welcome.limits` carries `max_frame_bytes`,
+`ping_interval_ms` and `replay_window`.
+
 `event.kind` is one of `unit`, `ask`, `message`, `gone`. `object` is the object
 itself, or `{ "id": ... }` for `gone`.
+
+A version refusal happens before any command exists, so it is delivered as a
+`result` with an empty `id` and `ok: false`.
 
 ### Commands
 
@@ -235,15 +242,42 @@ If it does not, it asks for a `snapshot`. The connector always keeps its cursor
 in `DM_PLUGIN_STATE_DIR` (or its own state dir), so a restart resumes rather than
 replays.
 
+**A cursor is not a resume point without a baseline.** This was missing from the
+first draft and the implementer caught it. A `bastion` that has never received a
+snapshot holds no state to replay *onto* — a cursor alone says "start here" with
+nothing to start from. So resume has two preconditions, not one:
+
+| Condition | Result |
+| --- | --- |
+| cursor held **and** a baseline snapshot exists | replay from `since` |
+| cursor held, **no** baseline | request a snapshot |
+| cursor not held | request a snapshot |
+
+The `welcome` frame therefore carries a `snapshot` boolean: `false` means resume,
+`true` means send one. The first draft said "asks for a snapshot" without naming
+a field, which left the connector guessing.
+
 **Heartbeat.** `bastion` pings every 30s. A node that misses two pings is marked
 `stale` and its units are shown as unknown, not as `working`. This is the
 "never block longer than 90 seconds" rule applied to the control plane: a silent
 connector is a cue to look, not a verdict.
 
+`stale` is **not** a sixth status. The five statuses belong to the connector and
+describe its work; `stale` is a `bastion`-side liveness mark about the
+connection. A stale node's units render as `Unknown`, which is a rendering
+decision, not a protocol value. Adding a sixth status would have let the control
+plane lie about what the connector said.
+
 **Disconnect.** A dropped connection changes nothing on the connector's side.
 Units keep running, asks stay open in the local state file, and the connector
 redials with backoff. This is 0003's optionality requirement, enforced by the
 protocol rather than by convention.
+
+**Replay window.** "Still holds that cursor" needs a bound, or `bastion` grows
+without limit. The window is configurable, default 512 events per node. Past it,
+the cursor is treated as not held and a snapshot is requested. The bound is
+announced in `welcome.limits` so a connector can reason about it rather than
+discover it.
 
 ### Versioning
 
@@ -282,9 +316,10 @@ does not change.
   protocol is a lie.
 - **`bastion` starts branching on `kind`.** The moment it does, the protocol is
   no longer generic and the adapter boundary has leaked.
-- **The resume cursor is not enough.** If a reconnect after a long gap always
-  needs a full snapshot, the cursor is decoration and the protocol is
-  snapshot-only in practice.
+- **The resume cursor is not enough.** *Resolved:* a cursor needs a baseline
+  snapshot to replay onto, and the replay window needs a bound. Both are now in
+  §Lifecycle, and `welcome.snapshot` names the field the first draft left
+  implicit.
 - **WebSocket is blocked in practice.** If a proxy on any of the three machines
   refuses the upgrade, the SSE fallback is not optional and must be built first.
 - **The connector's CLI polling is too slow.** ACP assumes the connector can
