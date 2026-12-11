@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -203,7 +204,7 @@ func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
 	n.node = *hello.Node
 	n.stale = false
 	n.missed = 0
-	n.outstanding = map[string]struct{}{}
+	n.outstanding = map[uint64]struct{}{}
 	replay, needSnapshot := n.resume(hello.Since)
 	// The connection is installed but not ready: SendCommand waits for the
 	// startup frames rather than racing them onto the wire. A snapshot bastion
@@ -367,11 +368,16 @@ func (h *Hub) handleFrame(ctx context.Context, nodeID string, n *nodeState, c *c
 		// alive. A repeated, old or unrelated nonce must not clear the miss
 		// counter: otherwise a connector that answers nothing current could
 		// keep its units looking known by replaying one stale pong.
-		if _, ok := n.outstanding[f.Nonce]; !ok {
+		id, ok := parsePingNonce(f.Nonce)
+		if !ok {
 			n.mu.Unlock()
 			return nil
 		}
-		delete(n.outstanding, f.Nonce)
+		if _, ok := n.outstanding[id]; !ok {
+			n.mu.Unlock()
+			return nil
+		}
+		delete(n.outstanding, id)
 		n.missed = 0
 		n.stale = false
 		n.mu.Unlock()
@@ -383,6 +389,28 @@ func (h *Hub) handleFrame(ctx context.Context, nodeID string, n *nodeState, c *c
 	default:
 		return fmt.Errorf("server: unexpected frame %q from connector", f.Type)
 	}
+}
+
+// pingNonce is the wire form of a heartbeat nonce. The node id is carried so a
+// log or a test reads which node a ping belonged to; the id alone is what the
+// outstanding set keys on.
+func pingNonce(nodeID string, id uint64) string {
+	return fmt.Sprintf("%s-%d", nodeID, id)
+}
+
+// parsePingNonce splits a pong nonce back into its sequence number. A nonce
+// this bastion never minted parses as not-ok and is ignored, so a connector
+// cannot conjure an answer.
+func parsePingNonce(nonce string) (uint64, bool) {
+	i := strings.LastIndexByte(nonce, '-')
+	if i < 0 || i+1 >= len(nonce) {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(nonce[i+1:], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
 }
 
 // pingLoop pings every PingInterval. Two missed pings mark the node stale.
@@ -421,11 +449,20 @@ func (h *Hub) pingLoop(ctx context.Context, nodeID string, n *nodeState, c *conn
 		// reused and a late pong cannot answer a later ping. Only a nonce that
 		// is still outstanding counts as an answer.
 		n.pingID++
-		nonce := fmt.Sprintf("%s-%d", nodeID, n.pingID)
+		id := n.pingID
 		if n.outstanding == nil {
-			n.outstanding = map[string]struct{}{}
+			n.outstanding = map[uint64]struct{}{}
 		}
-		n.outstanding[nonce] = struct{}{}
+		n.outstanding[id] = struct{}{}
+		// Keep the set bounded: drop anything older than the newest
+		// outstandingPings ids. Those pings are already accounted for by the
+		// miss counter, so their pongs are stale by definition.
+		for old := range n.outstanding {
+			if old+outstandingPings-1 < id {
+				delete(n.outstanding, old)
+			}
+		}
+		nonce := pingNonce(nodeID, id)
 		n.mu.Unlock()
 
 		wctx, wcancel := context.WithTimeout(ctx, h.cfg.PingTimeout)
