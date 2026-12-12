@@ -1,0 +1,57 @@
+# golangci-lint v2. The linter set is pinned, because a later release that
+# widens the default set would change a report the operator reads as this
+# tree's warnings.
+#
+# The naming rule this config enforces is in docs/standards/go.md. The config
+# catches the mechanical half of it; the judgement half is the page.
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    # revive carries the naming rules: var-naming for initialisms and
+    # underscores, receiver-naming for one receiver name per type.
+    - revive
+    # gocritic catches shadowing and a few naming smells the standard names.
+    - gocritic
+    # nolintlint stops a blanket //nolint from hiding a finding forever.
+    - nolintlint
+
+  settings:
+    revive:
+      rules:
+        # An initialism is spelled the Go way: ID, URL, HTTP, not Id, Url.
+        - name: var-naming
+        # One receiver name per type, used consistently.
+        - name: receiver-naming
+        # An exported name carries a doc comment that starts with the name.
+        - name: exported
+          arguments:
+            - disableStutteringCheck
+        # A package comment is not required for internal packages.
+        - name: package-comments
+          disabled: true
+
+    nolintlint:
+      # A //nolint must say which linter and why, or it is a silent hole.
+      require-explanation: true
+      require-specific: true
+      allow-unused: false
+
+  exclusions:
+    rules:
+      # A test may ignore a close error on a fixture it is about to discard.
+      - linters: [errcheck]
+        path: _test\.go
+        text: "Error return value of .*(Close|CloseNow)"
+
+issues:
+  # Report every finding. A capped list hides the tail, and the tail is where
+  # the naming problems live.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
