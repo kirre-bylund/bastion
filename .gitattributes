@@ -1,0 +1,11 @@
+# Go source is LF in the repository, whatever the checkout platform. Without
+# this, a Windows checkout with core.autocrlf=true hands gofmt CRLF files and
+# every file reports as unformatted.
+*.go text eol=lf
+
+# Config and docs are LF too, so a diff does not show a whole file changed.
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
