@@ -262,9 +262,9 @@ func TestValidateRejectsMissingIDs(t *testing.T) {
 	}
 
 	for name, obj := range map[string]any{
-		"unit":    Unit{ID: "", Status: StatusWorking},
-		"ask":     Ask{ID: "", Title: "which base?"},
-		"gone":    Gone{ID: ""},
+		"unit": Unit{ID: "", Status: StatusWorking},
+		"ask":  Ask{ID: "", Title: "which base?"},
+		"gone": Gone{ID: ""},
 	} {
 		kind := map[string]EventKind{"unit": EventUnit, "ask": EventAsk, "gone": EventGone}[name]
 		f, err := NewEventFrame(seq, kind, obj)

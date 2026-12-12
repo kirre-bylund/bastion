@@ -106,14 +106,6 @@ func (f *fakeConnector) send(frame acp.Frame) error {
 	return f.ws.Write(ctx, websocket.MessageText, raw)
 }
 
-// sendRaw sends an already-encoded frame, for the malformed frames a typed
-// builder cannot express.
-func (f *fakeConnector) sendRaw(raw []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return f.ws.Write(ctx, websocket.MessageText, raw)
-}
-
 // hello sends hello and returns the welcome frame.
 func (f *fakeConnector) hello(node acp.Node, since *uint64) acp.Frame {
 	f.t.Helper()
@@ -139,23 +131,6 @@ func (f *fakeConnector) waitFor(typ acp.FrameType) acp.Frame {
 		time.Sleep(5 * time.Millisecond)
 	}
 	f.t.Fatalf("timed out waiting for a %q frame; got %v", typ, f.types())
-	return acp.Frame{}
-}
-
-// waitForResult returns the result for a command id.
-func (f *fakeConnector) waitForResult(id string) acp.Frame {
-	f.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		f.mu.Lock()
-		frame, ok := f.results[id]
-		f.mu.Unlock()
-		if ok {
-			return frame
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	f.t.Fatalf("timed out waiting for a result for %q", id)
 	return acp.Frame{}
 }
 
@@ -258,4 +233,31 @@ func dialRaw(ctx context.Context, url, token string) (*websocket.Conn, *http.Res
 		opts.HTTPHeader = http.Header{"Authorization": []string{"Bearer " + token}}
 	}
 	return websocket.Dial(ctx, url, opts)
+}
+
+// waitResults returns the nth result frame received so far.
+func (f *fakeConnector) waitResults(n int) acp.Frame {
+	f.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := f.framesOf(acp.FrameResult); len(got) >= n {
+			return got[n-1]
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.t.Fatalf("timed out waiting for %d result frames; got %d", n, len(f.framesOf(acp.FrameResult)))
+	return acp.Frame{}
+}
+
+// sendEvent sends an event without waiting for an ack, for the frames that are
+// expected to be refused.
+func (f *fakeConnector) sendEvent(seq uint64, kind acp.EventKind, obj any) {
+	f.t.Helper()
+	frame, err := acp.NewEventFrame(seq, kind, obj)
+	if err != nil {
+		f.t.Fatalf("build event: %v", err)
+	}
+	if err := f.send(frame); err != nil {
+		f.t.Fatalf("send event: %v", err)
+	}
 }

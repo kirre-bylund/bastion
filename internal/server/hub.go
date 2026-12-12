@@ -339,12 +339,6 @@ func (l *replayLog) reset() {
 	l.n = 0
 }
 
-// len returns the number of retained frames.
-func (l *replayLog) len() int { return l.n }
-
-// oldest returns the oldest retained frame.
-func (l *replayLog) oldest() acp.Frame { return l.buf[l.start] }
-
 // after calls fn for every retained frame whose seq is greater than cursor, in
 // seq order.
 func (l *replayLog) after(cursor uint64, fn func(acp.Frame)) {

@@ -37,11 +37,16 @@ func ParseVersion(s string) (int, error) {
 type Status string
 
 const (
-	StatusIdle    Status = "idle"
+	// StatusIdle is a unit with nothing to do.
+	StatusIdle Status = "idle"
+	// StatusWorking is a unit that is alive and on it.
 	StatusWorking Status = "working"
+	// StatusBlocked is a unit that cannot proceed without a decision.
 	StatusBlocked Status = "blocked"
-	StatusDone    Status = "done"
-	StatusError   Status = "error"
+	// StatusDone is a unit whose work is in place and whose accept passed.
+	StatusDone Status = "done"
+	// StatusError is a unit that stopped on a failure.
+	StatusError Status = "error"
 )
 
 // Valid reports whether s is one of the five statuses.
@@ -58,11 +63,16 @@ func (s Status) Valid() bool {
 type Capability string
 
 const (
-	CapReport  Capability = "report"
-	CapAnswer  Capability = "answer"
+	// CapReport lets a connector send snapshots and events.
+	CapReport Capability = "report"
+	// CapAnswer lets bastion answer an ask on the connector's side.
+	CapAnswer Capability = "answer"
+	// CapMessage lets bastion post to the connector's message box.
 	CapMessage Capability = "message"
-	CapSpawn   Capability = "spawn"
-	CapFocus   Capability = "focus"
+	// CapSpawn lets bastion ask the connector to start a unit.
+	CapSpawn Capability = "spawn"
+	// CapFocus lets bastion move the connector's focus to a unit.
+	CapFocus Capability = "focus"
 )
 
 // Valid reports whether c is one of the five capabilities.
@@ -78,10 +88,14 @@ func (c Capability) Valid() bool {
 type Action string
 
 const (
-	ActionAnswer  Action = "answer"
+	// ActionAnswer answers an ask on the connector's side.
+	ActionAnswer Action = "answer"
+	// ActionMessage posts to the connector's message box.
 	ActionMessage Action = "message"
-	ActionSpawn   Action = "spawn"
-	ActionFocus   Action = "focus"
+	// ActionSpawn asks the connector to start a unit.
+	ActionSpawn Action = "spawn"
+	// ActionFocus moves the connector's focus to a unit.
+	ActionFocus Action = "focus"
 )
 
 // Capability returns the capability a connector must declare to receive the
@@ -198,28 +212,41 @@ type Gone struct {
 type FrameType string
 
 const (
-	// Connector to bastion.
-	FrameHello    FrameType = "hello"
+	// FrameHello opens a connection: protocol, node identity, and the cursor
+	// the connector last delivered.
+	FrameHello FrameType = "hello"
+	// FrameSnapshot is a connector's full state, sent after welcome asks for it.
 	FrameSnapshot FrameType = "snapshot"
-	FrameEvent    FrameType = "event"
-	FrameResult   FrameType = "result"
-	FramePong     FrameType = "pong"
+	// FrameEvent is one change to a connector's state.
+	FrameEvent FrameType = "event"
+	// FrameResult is a connector's answer to a command.
+	FrameResult FrameType = "result"
+	// FramePong answers a ping.
+	FramePong FrameType = "pong"
 
-	// Bastion to connector.
+	// FrameWelcome is bastion's answer to hello: identity, limits, and whether
+	// a snapshot is wanted.
 	FrameWelcome FrameType = "welcome"
+	// FrameCommand is one instruction from bastion.
 	FrameCommand FrameType = "command"
-	FramePing    FrameType = "ping"
-	FrameAck     FrameType = "ack"
+	// FramePing asks the connector to prove it is alive.
+	FramePing FrameType = "ping"
+	// FrameAck confirms an event was ingested.
+	FrameAck FrameType = "ack"
 )
 
 // EventKind names what an event carries.
 type EventKind string
 
 const (
-	EventUnit    EventKind = "unit"
-	EventAsk     EventKind = "ask"
+	// EventUnit carries a unit's new state.
+	EventUnit EventKind = "unit"
+	// EventAsk carries an ask that was opened or answered.
+	EventAsk EventKind = "ask"
+	// EventMessage carries one message log entry.
 	EventMessage EventKind = "message"
-	EventGone    EventKind = "gone"
+	// EventGone carries the id of an object that left the connector.
+	EventGone EventKind = "gone"
 )
 
 // Limits is what bastion tells a connector about the connection.
