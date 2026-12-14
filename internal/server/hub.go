@@ -81,6 +81,10 @@ type Hub struct {
 	cfg    Config
 	tokens *TokenStore
 
+	// tokenPath is where the tokens live, so a connection can pick up a change
+	// made by another process. Empty means the store is memory-only.
+	tokenPath string
+
 	mu    sync.Mutex
 	nodes map[string]*nodeState
 }
@@ -96,6 +100,10 @@ func New(cfg Config) *Hub {
 
 // Tokens returns the hub's token store.
 func (h *Hub) Tokens() *TokenStore { return h.tokens }
+
+// SetTokenPath tells the hub where its tokens live, so a connection reloads
+// them when another process changes the file.
+func (h *Hub) SetTokenPath(path string) { h.tokenPath = path }
 
 // nodeState is everything bastion holds about one node.
 type nodeState struct {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -139,6 +140,16 @@ func bearerToken(r *http.Request) (string, bool) {
 }
 
 func (h *Hub) handleConnect(w http.ResponseWriter, r *http.Request) {
+	// Pick up a token minted or revoked by another invocation before deciding.
+	// The serving process holds the store in memory, so without this a revoked
+	// token would still open connections and a new one would be refused until a
+	// restart.
+	if h.tokenPath != "" {
+		if err := h.tokens.Reload(h.tokenPath); err != nil {
+			log.Printf("server: reload tokens: %v", err)
+		}
+	}
+
 	token, ok := bearerToken(r)
 	if !ok {
 		http.Error(w, "missing bearer token", http.StatusUnauthorized)

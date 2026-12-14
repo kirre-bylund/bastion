@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -140,21 +141,48 @@ func mapStatus(s string) acp.Status {
 	}
 }
 
-// askReply is the shape `dm ask list --json` prints.
+// askReply is the shape `dm ask list --json` prints. It is dm's own
+// ask.ListReply: the full request, including every question and option.
+//
+// There is no state field. An ask is in the list while it is open and gone from
+// it once answered, so presence is the state. Filtering on a "state" field
+// dropped every ask, because the field never existed.
 type askReply struct {
 	Asks []struct {
-		ID     string `json:"id"`
-		Pane   string `json:"pane"`
-		State  string `json:"state"`
-		Tool   string `json:"toolCall"`
-		Header string `json:"header"`
+		ID         string     `json:"id"`
+		Pane       string     `json:"pane"`
+		ToolCallID string     `json:"toolCallId"`
+		At         time.Time  `json:"at"`
+		Questions  []question `json:"questions"`
+		Answer     *struct {
+			At time.Time `json:"at"`
+		} `json:"answer,omitempty"`
 	} `json:"asks"`
+}
+
+// question is one decision inside an ask, as dm stores it.
+type question struct {
+	Question    string   `json:"question"`
+	Header      string   `json:"header"`
+	MultiSelect bool     `json:"multiSelect,omitempty"`
+	Options     []option `json:"options"`
+}
+
+// option is one choice in a question.
+type option struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
 }
 
 // asks reads the open question sets and maps each to an ACP ask.
 //
 // Only open asks are reported: an answered one is the agent's business, and
-// bastion's job is to show what still needs a human.
+// bastion's job is to show what still needs a human. dm drops an ask from the
+// list once it is answered, so an entry with an answer is skipped defensively.
+//
+// The questions and options are carried through in full. A client cannot render
+// a decision, or derive the question and option indexes an answer command
+// needs, from a title alone.
 func (d *dm) asks(ctx context.Context) ([]acp.Ask, error) {
 	out, err := d.run(ctx, "ask", "list", "--json")
 	if err != nil {
@@ -166,35 +194,60 @@ func (d *dm) asks(ctx context.Context) ([]acp.Ask, error) {
 	}
 	asks := make([]acp.Ask, 0, len(reply.Asks))
 	for _, a := range reply.Asks {
-		if a.State != "open" {
+		if a.Answer != nil {
 			continue
 		}
+		qs := make([]acp.Question, 0, len(a.Questions))
+		for _, q := range a.Questions {
+			opts := make([]acp.Option, 0, len(q.Options))
+			for _, o := range q.Options {
+				opts = append(opts, acp.Option{Label: o.Label, Description: o.Description})
+			}
+			qs = append(qs, acp.Question{
+				Header:   q.Header,
+				Question: q.Question,
+				Multi:    q.MultiSelect,
+				Options:  opts,
+			})
+		}
 		asks = append(asks, acp.Ask{
-			ID:    a.ID,
-			Unit:  a.Pane,
-			Title: askTitle(a.Header, a.Tool),
-			Questions: []acp.Question{{
-				Header:   a.Header,
-				Question: askTitle(a.Header, a.Tool),
-			}},
+			ID:        a.ID,
+			Unit:      a.Pane,
+			Title:     askTitle(a.Questions, a.ToolCallID),
+			Created:   a.At,
+			Questions: qs,
 		})
 	}
 	return asks, nil
 }
 
-// askTitle is the one line an ask shows in a list. dm's list carries the header
-// and the tool call, not the question text, so the title is built from those.
-func askTitle(header, tool string) string {
-	switch {
-	case header != "" && tool != "":
-		return header + " (" + tool + ")"
-	case header != "":
-		return header
-	case tool != "":
-		return tool
-	default:
-		return "question"
+// askTitle is the one line an ask shows in a list. The first question's header
+// is the human's own summary of the decision, so it is the best title; the tool
+// call is the fallback, because it at least says which agent is waiting.
+func askTitle(questions []question, tool string) string {
+	if len(questions) > 0 {
+		if h := strings.TrimSpace(questions[0].Header); h != "" {
+			return h
+		}
+		if q := strings.TrimSpace(questions[0].Question); q != "" {
+			return firstLine(q)
+		}
 	}
+	if tool != "" {
+		return tool
+	}
+	return "question"
+}
+
+// firstLine is the first non-empty line of s, trimmed. A question can be a
+// paragraph, and a list row is one line.
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // msgReply is the shape `dm msg list --json` prints.
@@ -245,6 +298,12 @@ func parseTime(s string) time.Time {
 	return t
 }
 
+// errNoPane is the pane is not in the session. It is distinct from a read
+// failure: a pane that is gone should be reported gone, but a pane that could
+// not be read must not be, or a transient CLI failure deletes a live pane from
+// bastion until something else happens to refresh it.
+var errNoPane = errors.New("no such pane")
+
 // unit reads one pane and maps it to an ACP unit.
 func (d *dm) unit(ctx context.Context, id string) (acp.Unit, error) {
 	units, err := d.units(ctx)
@@ -256,7 +315,7 @@ func (d *dm) unit(ctx context.Context, id string) (acp.Unit, error) {
 			return u, nil
 		}
 	}
-	return acp.Unit{}, fmt.Errorf("no pane %q", id)
+	return acp.Unit{}, fmt.Errorf("%w: %q", errNoPane, id)
 }
 
 // subCommand builds the `dm msg sub` process for a key prefix. It is a process
