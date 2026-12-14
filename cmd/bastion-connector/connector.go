@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -22,19 +24,108 @@ type connector struct {
 	cfg config
 	dm  *dm
 
+	// mu guards cursor. The event lane and the read loop both touch it: the
+	// lane advances it, and a replay from bastion moves it forward. Without the
+	// lock the two race, and a lost update would make the next resume replay an
+	// event bastion already has.
+	mu sync.Mutex
 	// cursor is the last seq this connector delivered. It is persisted so a
 	// restart resumes rather than replays, which is what 0004's hello.since is
 	// for.
 	cursor uint64
+
+	// sentAsks and sentMessages are what the last reconcile pass reported, so a
+	// steady state costs no frames. They are guarded by mu because the event
+	// lane is the only writer but a test may read them.
+	sentAsks    map[string]string
+	sentMessage map[uint64]struct{}
 }
 
 func newConnector(cfg config) *connector {
 	c := &connector{
-		cfg: cfg,
-		dm:  newDM("", cfg.session),
+		cfg:         cfg,
+		dm:          newDM("", cfg.session),
+		sentAsks:    map[string]string{},
+		sentMessage: map[uint64]struct{}{},
 	}
 	c.loadCursor()
 	return c
+}
+
+// knownAsk reports whether a's current content was already reported. The
+// content is compared, not just the id: an ask whose questions changed is a
+// different decision and must be re-sent.
+func (c *connector) knownAsk(a acp.Ask) bool {
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev, ok := c.sentAsks[a.ID]
+	return ok && prev == string(raw)
+}
+
+// rememberAsk records a as reported.
+func (c *connector) rememberAsk(a acp.Ask) {
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sentAsks[a.ID] = string(raw)
+}
+
+// forgetAsk drops a from the reported set.
+func (c *connector) forgetAsk(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.sentAsks, id)
+}
+
+// askSet returns the ids reported so far.
+func (c *connector) askSet() map[string]struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]struct{}, len(c.sentAsks))
+	for id := range c.sentAsks {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+// knownMessage reports whether seq was already reported.
+func (c *connector) knownMessage(seq uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.sentMessage[seq]
+	return ok
+}
+
+// rememberMessage records seq as reported.
+func (c *connector) rememberMessage(seq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sentMessage[seq] = struct{}{}
+}
+
+// getCursor returns the current cursor.
+func (c *connector) getCursor() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cursor
+}
+
+// setCursor moves the cursor forward to seq. It never moves backwards: a replay
+// that arrives out of order must not rewind the resume point.
+func (c *connector) setCursor(seq uint64) {
+	c.mu.Lock()
+	if seq > c.cursor {
+		c.cursor = seq
+	}
+	c.mu.Unlock()
+	c.saveCursor()
 }
 
 // run dials bastion and keeps the link up until ctx ends.
@@ -199,8 +290,12 @@ func (c *connector) sendSnapshot(ctx context.Context, ws *websocket.Conn) error 
 // reconnect that happens between the two must resume from the event it already
 // sent, or bastion would see it twice.
 func (c *connector) sendEvent(ctx context.Context, ws *websocket.Conn, kind acp.EventKind, obj any) error {
+	c.mu.Lock()
 	c.cursor++
-	f, err := acp.NewEventFrame(c.cursor, kind, obj)
+	seq := c.cursor
+	c.mu.Unlock()
+
+	f, err := acp.NewEventFrame(seq, kind, obj)
 	if err != nil {
 		return err
 	}
@@ -218,9 +313,20 @@ func (c *connector) sendEvent(ctx context.Context, ws *websocket.Conn, kind acp.
 func (c *connector) serve(ctx context.Context, ws *websocket.Conn) error {
 	// The event lane runs beside the read loop: dm's message log is the event
 	// bus, and a subscription is how a change reaches bastion without polling.
+	//
+	// The lane is joined before this returns. A watcher still running after the
+	// socket is gone would keep advancing the cursor while the next session
+	// reads it, which is a data race and competing writes to the same file.
 	evCtx, stopEvents := context.WithCancel(ctx)
-	defer stopEvents()
-	go c.watchEvents(evCtx, ws)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.watchEvents(evCtx, ws)
+	}()
+	defer func() {
+		stopEvents()
+		<-done
+	}()
 
 	for {
 		f, err := readFrame(ctx, ws)
@@ -234,6 +340,12 @@ func (c *connector) serve(ctx context.Context, ws *websocket.Conn) error {
 			}
 		case acp.FrameCommand:
 			c.handleCommand(ctx, ws, f)
+		case acp.FrameEvent:
+			// A resume replays the events after hello.since. They are already
+			// applied on bastion's side, so the only thing to do is move the
+			// cursor past them: leaving it behind would make every reconnect
+			// replay the same events and never make progress.
+			c.setCursor(f.SeqValue())
 		case acp.FrameAck:
 			// The cursor already moved when the event was written; an ack is
 			// confirmation, not a new position.
@@ -267,6 +379,11 @@ func (c *connector) watchEvents(ctx context.Context, ws *websocket.Conn) {
 }
 
 // streamEvents runs one `dm msg sub` and reports what it prints.
+//
+// A notify entry says a pane changed, not what it changed to, so the pane is
+// re-read. Asks and messages are reconciled on the same tick: dm's notify lane
+// carries pane changes only, so without this a new ask would stay invisible and
+// an answered one would stay open for as long as the connection lived.
 func (c *connector) streamEvents(ctx context.Context, ws *websocket.Conn) error {
 	cmd := c.dm.subCommand(ctx, "notify/")
 	stdout, err := cmd.StdoutPipe()
@@ -296,19 +413,79 @@ func (c *connector) streamEvents(ctx context.Context, ws *websocket.Conn) error 
 		if pane == "" || pane == entry.Key {
 			continue
 		}
-		unit, err := c.dm.unit(ctx, pane)
-		if err != nil {
-			// The pane may have gone between the entry and the read. Report it
-			// gone rather than inventing a state.
-			if err := c.sendEvent(ctx, ws, acp.EventGone, acp.Gone{ID: pane}); err != nil {
-				return err
-			}
-			continue
+		if err := c.reportPane(ctx, ws, pane); err != nil {
+			return err
 		}
-		if err := c.sendEvent(ctx, ws, acp.EventUnit, unit); err != nil {
+		if err := c.reconcile(ctx, ws); err != nil {
 			return err
 		}
 	}
+}
+
+// reportPane re-reads one pane and reports it.
+//
+// A pane that is genuinely gone is reported gone. A pane that could not be read
+// is not: a transient CLI failure would otherwise delete a live pane from
+// bastion, and nothing would restore it until the next notification.
+func (c *connector) reportPane(ctx context.Context, ws *websocket.Conn, pane string) error {
+	unit, err := c.dm.unit(ctx, pane)
+	if err != nil {
+		if errors.Is(err, errNoPane) {
+			return c.sendEvent(ctx, ws, acp.EventGone, acp.Gone{ID: pane})
+		}
+		log.Printf("bastion-connector: read pane %s: %v", pane, err)
+		return nil
+	}
+	return c.sendEvent(ctx, ws, acp.EventUnit, unit)
+}
+
+// reconcile reports asks and messages that changed since the last pass.
+//
+// Both are compared against what was last sent, so a steady state costs no
+// frames. An ask that disappeared is reported gone, which is how an answered
+// ask leaves bastion's view.
+func (c *connector) reconcile(ctx context.Context, ws *websocket.Conn) error {
+	asks, err := c.dm.asks(ctx)
+	if err != nil {
+		log.Printf("bastion-connector: read asks: %v", err)
+		return nil
+	}
+	seenAsks := make(map[string]struct{}, len(asks))
+	for _, a := range asks {
+		seenAsks[a.ID] = struct{}{}
+		if c.knownAsk(a) {
+			continue
+		}
+		if err := c.sendEvent(ctx, ws, acp.EventAsk, a); err != nil {
+			return err
+		}
+		c.rememberAsk(a)
+	}
+	for id := range c.askSet() {
+		if _, ok := seenAsks[id]; ok {
+			continue
+		}
+		if err := c.sendEvent(ctx, ws, acp.EventGone, acp.Gone{ID: id}); err != nil {
+			return err
+		}
+		c.forgetAsk(id)
+	}
+
+	msgs, err := c.dm.messages(ctx)
+	if err != nil {
+		log.Printf("bastion-connector: read messages: %v", err)
+		return nil
+	}
+	for _, m := range msgs {
+		if c.knownMessage(m.Seq) {
+			continue
+		}
+		if err := c.sendEvent(ctx, ws, acp.EventMessage, m); err != nil {
+			return err
+		}
+		c.rememberMessage(m.Seq)
+	}
+	return nil
 }
 
 // handleCommand runs one instruction and reports the outcome.
@@ -419,7 +596,9 @@ func (c *connector) loadCursor() {
 	if err != nil {
 		return
 	}
+	c.mu.Lock()
 	c.cursor = n
+	c.mu.Unlock()
 }
 
 // saveCursor persists the cursor. A failed write is logged, not fatal: the
@@ -429,7 +608,7 @@ func (c *connector) saveCursor() {
 		log.Printf("bastion-connector: state dir: %v", err)
 		return
 	}
-	raw := strconv.FormatUint(c.cursor, 10)
+	raw := strconv.FormatUint(c.getCursor(), 10)
 	if err := os.WriteFile(c.cursorPath(), []byte(raw), 0o600); err != nil {
 		log.Printf("bastion-connector: save cursor: %v", err)
 	}

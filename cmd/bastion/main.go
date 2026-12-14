@@ -53,23 +53,33 @@ func main() {
 	if err := hub.Tokens().Load(tokenPath); err != nil {
 		log.Fatalf("bastion: %v", err)
 	}
+	hub.SetTokenPath(tokenPath)
 
 	// The token commands are the provisioning path: a connector needs a token
 	// before it can dial, and the token has to outlive this process.
+	//
+	// Each runs as its own process, so the read-modify-write is done under an
+	// interprocess lock. Without it two concurrent mints lose one another's
+	// additions, and a mint racing a revoke can restore a revoked credential.
 	switch {
 	case *mint != "":
-		token, err := hub.Tokens().Mint(*mint)
+		var token string
+		err := server.Provision(tokenPath, func(t *server.TokenStore) error {
+			var err error
+			token, err = t.Mint(*mint)
+			return err
+		})
 		if err != nil {
-			log.Fatalf("bastion: %v", err)
-		}
-		if err := hub.Tokens().Save(tokenPath); err != nil {
 			log.Fatalf("bastion: %v", err)
 		}
 		fmt.Println(token)
 		return
 	case *revoke != "":
-		hub.Tokens().Revoke(*revoke)
-		if err := hub.Tokens().Save(tokenPath); err != nil {
+		err := server.Provision(tokenPath, func(t *server.TokenStore) error {
+			t.Revoke(*revoke)
+			return nil
+		})
+		if err != nil {
 			log.Fatalf("bastion: %v", err)
 		}
 		return

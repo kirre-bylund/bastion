@@ -71,12 +71,22 @@ func TestUnitsMapPanes(t *testing.T) {
 	}
 }
 
-// TestAsksReportOnlyOpen: an answered ask is the agent's business. bastion
-// shows what still needs a human.
-func TestAsksReportOnlyOpen(t *testing.T) {
+// TestAsksCarryTheirQuestions: dm's ask list has no state field — an ask is in
+// the list while it is open — so presence is the state. The questions and
+// options must survive, because a client cannot render a decision, or derive
+// the indexes an answer needs, from a title alone.
+func TestAsksCarryTheirQuestions(t *testing.T) {
 	reply := `{"asks":[
-		{"id":"a1","pane":"w1p1","state":"open","header":"base","toolCall":"toolu_1"},
-		{"id":"a2","pane":"w1p1","state":"answered","header":"gone","toolCall":"toolu_2"}
+		{"id":"a1","pane":"w1p1","toolCallId":"toolu_1","at":"2026-12-14T10:00:00Z",
+		 "questions":[
+			{"header":"Base branch","question":"Which base?","options":[
+				{"label":"main","description":"the trunk"},
+				{"label":"release","description":"the cut"}]},
+			{"header":"Notes","question":"Anything else?","multiSelect":true,"options":[]}
+		 ]},
+		{"id":"a2","pane":"w1p1","toolCallId":"toolu_2","at":"2026-12-14T10:01:00Z",
+		 "questions":[{"header":"Done","question":"ok?","options":[]}],
+		 "answer":{"at":"2026-12-14T10:02:00Z"}}
 	]}`
 	d := stubDMReply(t, reply)
 	asks, err := d.asks(context.Background())
@@ -84,13 +94,55 @@ func TestAsksReportOnlyOpen(t *testing.T) {
 		t.Fatalf("asks: %v", err)
 	}
 	if len(asks) != 1 {
-		t.Fatalf("asks = %d, want only the open one", len(asks))
+		t.Fatalf("asks = %d, want only the unanswered one", len(asks))
 	}
-	if asks[0].ID != "a1" || asks[0].Unit != "w1p1" {
-		t.Fatalf("ask = %+v", asks[0])
+	a := asks[0]
+	if a.ID != "a1" || a.Unit != "w1p1" {
+		t.Fatalf("ask = %+v", a)
 	}
-	if asks[0].Title == "" {
-		t.Error("ask has no title")
+	if a.Title != "Base branch" {
+		t.Errorf("title = %q, want the first question's header", a.Title)
+	}
+	if a.Created.IsZero() {
+		t.Error("the created time was dropped")
+	}
+	if len(a.Questions) != 2 {
+		t.Fatalf("questions = %d, want 2", len(a.Questions))
+	}
+	if a.Questions[0].Question != "Which base?" {
+		t.Errorf("question text = %q", a.Questions[0].Question)
+	}
+	if len(a.Questions[0].Options) != 2 {
+		t.Fatalf("options = %d, want 2", len(a.Questions[0].Options))
+	}
+	if a.Questions[0].Options[1].Label != "release" {
+		t.Errorf("option = %+v", a.Questions[0].Options[1])
+	}
+	if a.Questions[0].Options[1].Description != "the cut" {
+		t.Errorf("option description = %q", a.Questions[0].Options[1].Description)
+	}
+	if !a.Questions[1].Multi {
+		t.Error("multi-select was dropped")
+	}
+}
+
+// TestAskTitleFallsBack: an ask with no header still needs a one-line title.
+func TestAskTitleFallsBack(t *testing.T) {
+	cases := []struct {
+		name string
+		qs   []question
+		tool string
+		want string
+	}{
+		{"header", []question{{Header: "Base"}}, "toolu_1", "Base"},
+		{"question", []question{{Question: "Which base?\nmore detail"}}, "toolu_1", "Which base?"},
+		{"tool", nil, "toolu_1", "toolu_1"},
+		{"nothing", nil, "", "question"},
+	}
+	for _, c := range cases {
+		if got := askTitle(c.qs, c.tool); got != c.want {
+			t.Errorf("%s: askTitle = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
